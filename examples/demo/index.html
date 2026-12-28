@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>SiteNote Demo — Desktop &amp; Mobile Element Comments</title>
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --brand: #2563eb;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+        padding-bottom: 110px;
+      }
+      header {
+        background: var(--card);
+        border-bottom: 1px solid var(--border);
+        position: sticky;
+        top: 0;
+        z-index: 10;
+      }
+      .nav {
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 14px 20px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .logo {
+        font-weight: 800;
+        font-size: 18px;
+        letter-spacing: -0.02em;
+      }
+      .auth-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      select {
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font-size: 14px;
+      }
+      main {
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 28px 20px;
+        display: grid;
+        gap: 24px;
+      }
+      .hero {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 28px;
+      }
+      .hero h1 {
+        margin: 0 0 10px;
+        font-size: clamp(24px, 4vw, 36px);
+        line-height: 1.15;
+      }
+      .hero p {
+        margin: 0 0 18px;
+        color: var(--muted);
+        max-width: 62ch;
+      }
+      .cta-row {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 10px 16px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font-weight: 600;
+        font-size: 14px;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .btn-primary {
+        background: var(--brand);
+        border-color: var(--brand);
+        color: #fff;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+        gap: 16px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .card h2,
+      .card h3 {
+        margin: 0;
+      }
+      .price {
+        font-size: 28px;
+        font-weight: 800;
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .code-box {
+        background: #0f172a;
+        color: #e2e8f0;
+        padding: 14px 16px;
+        border-radius: 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        overflow-x: auto;
+      }
+      .form-row {
+        display: grid;
+        gap: 10px;
+        max-width: 440px;
+      }
+      input[type="email"],
+      input[type="text"] {
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        font-size: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <header data-component="TopNav">
+      <div class="nav">
+        <div class="logo" data-testid="brand-logo">Acme Demo App</div>
+        <div class="auth-bar">
+          <label for="auth-mode">Host App Auth:</label>
+          <select id="auth-mode" data-testid="auth-mode-select">
+            <option value="anon">Anonymous / Guest (no token)</option>
+            <option value="alice">Signed in: Alice Chen (Bearer token)</option>
+            <option value="bob">Signed in: Bob Rivera (Bearer token)</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" data-component="HeroSection" data-source-file="examples/demo/index.html">
+        <h1 data-testid="hero-heading">Try leaving notes on any element</h1>
+        <p>
+          Click <strong>+ Note</strong> in the bottom-right corner to pick any element on desktop or
+          tap any element on mobile (scrolling still works while picking!). Open
+          <strong>Comments</strong> to leave a page-level note, reply, or resolve threads.
+        </p>
+        <div class="cta-row">
+          <button type="button" class="btn btn-primary" data-testid="hero-primary-cta">
+            Start Free Trial
+          </button>
+          <button type="button" class="btn" data-testid="hero-secondary-cta">
+            View Documentation
+          </button>
+        </div>
+      </section>
+
+      <section class="grid" data-component="PricingGrid">
+        <article class="card" data-testid="plan-starter">
+          <h3>Starter</h3>
+          <div class="price">$0<span class="muted"> / mo</span></div>
+          <p class="muted">Great for local prototyping with SQLite or JSON storage.</p>
+          <button type="button" class="btn" data-testid="choose-starter">Choose Starter</button>
+        </article>
+        <article class="card" data-testid="plan-pro">
+          <h3>Pro</h3>
+          <div class="price">$29<span class="muted"> / mo</span></div>
+          <p class="muted">Deployable backend, pluggable auth, and agent webhooks.</p>
+          <button type="button" class="btn btn-primary" data-testid="choose-pro">
+            Upgrade to Pro
+          </button>
+        </article>
+        <article class="card" data-testid="plan-team">
+          <h3>Team</h3>
+          <div class="price">$99<span class="muted"> / mo</span></div>
+          <p class="muted">Shared annotations across staging previews and mobile QA.</p>
+          <button type="button" class="btn" data-testid="choose-team">Contact Sales</button>
+        </article>
+      </section>
+
+      <section class="card" data-component="NewsletterForm">
+        <h2>Interactive Settings Form</h2>
+        <p class="muted">
+          Notice that when Pick Element mode is active, tapping or clicking inputs/buttons selects
+          them for commenting instead of submitting the form.
+        </p>
+        <form class="form-row" onsubmit="event.preventDefault(); alert('Form submitted!');">
+          <input
+            type="email"
+            data-testid="notification-email"
+            placeholder="you@company.com"
+            aria-label="Notification email"
+          />
+          <button type="submit" class="btn btn-primary" data-testid="save-settings-btn">
+            Save Preferences
+          </button>
+        </form>
+      </section>
+
+      <section class="card" data-component="AgentInstructions">
+        <h2>Inspect these comments from a local AI agent</h2>
+        <p class="muted">
+          Every comment posted on this page is persisted to <code>.sitenote/comments.db</code> (or
+          <code>.sitenote/comments.json</code>). Point any coding agent at it:
+        </p>
+        <pre class="code-box">pnpm sitenote list --format prompt
+pnpm sitenote resolve &lt;id-prefix&gt; --note "Fixed spacing on mobile"</pre>
+      </section>
+    </main>
+
+    <!-- Load the standalone framework-agnostic Web Component bundle -->
+    <script src="/widget/sitenote.iife.js"></script>
+    <script>
+      const DEMO_USERS = {
+        anon: null,
+        alice: {
+          token: "demo-token-alice",
+          user: { id: "usr_alice", name: "Alice Chen", email: "alice@example.com" },
+        },
+        bob: {
+          token: "demo-token-bob",
+          user: { id: "usr_bob", name: "Bob Rivera", email: "bob@example.com" },
+        },
+      };
+
+      const selectEl = document.getElementById("auth-mode");
+      let activeProfile = DEMO_USERS.anon;
+
+      window.SiteNote.initSiteNote({
+        endpoint: "/api",
+        theme: "auto",
+        position: "bottom-right",
+        allowAnonymous: true,
+        getAuthHeaders: () =>
+          activeProfile ? { Authorization: `Bearer ${activeProfile.token}` } : {},
+        user: () => (activeProfile ? activeProfile.user : null),
+      });
+
+      selectEl.addEventListener("change", () => {
+        activeProfile = DEMO_USERS[selectEl.value] ?? null;
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,75 @@
+{
+  "name": "@haphazarddev/sitenote",
+  "version": "0.1.0",
+  "description": "Embeddable page & element commenting widget with pluggable optional auth, simple backend, and local AI agent CLI",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HaphazardDev/sitenote.git"
+  },
+  "homepage": "https://github.com/HaphazardDev/sitenote#readme",
+  "bugs": {
+    "url": "https://github.com/HaphazardDev/sitenote/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "pnpm@10.33.2",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "docs",
+    "README.md"
+  ],
+  "bin": {
+    "sitenote": "./dist/cli/bin.js",
+    "sitenote-server": "./dist/server/bin.js"
+  },
+  "main": "./dist/widget/sitenote.js",
+  "module": "./dist/widget/sitenote.js",
+  "types": "./dist/widget/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/widget/index.d.ts",
+      "import": "./dist/widget/sitenote.js"
+    },
+    "./widget": {
+      "types": "./dist/widget/index.d.ts",
+      "import": "./dist/widget/sitenote.js"
+    },
+    "./widget/iife": "./dist/widget/sitenote.iife.js",
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli/index.d.ts",
+      "import": "./dist/cli/index.js"
+    }
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build:node": "tsc -p tsconfig.json",
+    "build:widget": "vite build && tsc -p tsconfig.widget.json --emitDeclarationOnly",
+    "build": "pnpm clean && pnpm build:node && pnpm build:widget",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.widget.json --noEmit",
+    "test": "node --test dist/server/*.test.js dist/cli/*.test.js",
+    "dev:server": "node dist/server/bin.js",
+    "dev:demo": "node examples/demo/serve.mjs",
+    "sitenote": "node dist/cli/bin.js",
+    "prepublishOnly": "pnpm build && pnpm typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
