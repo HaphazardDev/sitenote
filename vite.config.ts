@@ -5,13 +5,13 @@ export default defineConfig({
   build: {
     outDir: "dist/widget",
     lib: {
-      entry: resolve(__dirname, "src/widget/index.ts"),
+      entry: resolve(import.meta.dirname, "src/widget/index.ts"),
       name: "SiteNote",
       fileName: (format) => (format === "es" ? "sitenote.js" : `sitenote.${format}.js`),
       formats: ["es", "iife"],
     },
     sourcemap: true,
-    minify: "esbuild",
+    minify: true,
     emptyOutDir: false,
   },
 });

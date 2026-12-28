@@ -1,13 +1,13 @@
-# Minimal standalone SiteNote server image (Node 22+ built-in SQLite, zero native builds)
-FROM node:22-alpine AS builder
+# Minimal standalone SiteNote server image (Node 26 built-in SQLite, zero native builds)
+FROM node:26-alpine AS builder
 WORKDIR /app
-RUN corepack enable
+RUN npm install -g pnpm@12.31.0
 COPY package.json pnpm-lock.yaml tsconfig.json tsconfig.widget.json vite.config.ts ./
 RUN pnpm install --frozen-lockfile
 COPY src ./src
 RUN pnpm build
 
-FROM node:22-alpine
+FROM node:26-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=4747
