@@ -7,6 +7,13 @@ An embeddable page & element commenting plugin for any web app — built for des
 
 ---
 
+## Features
+
+- **Framework-agnostic Web Component (`<sitenote-widget>`)** — Shadow DOM CSS isolation (~14 kB gzipped), works via `<script>` tag or SSR-safe ESM import.
+- **Desktop & mobile-first UX** — Hover picking + `Alt+C` shortcut on desktop; scroll-safe tap picking, **↑ Parent / ↓ Child** DOM nudging, iOS `visualViewport` keyboard-aware bottom sheet, orphaned element detection, and `?sitenote=<id>` deep links.
+- **Rich AI agent context** — Auto-detects React/Vue/Svelte dev component source hints + `data-component` attributes, captures recent `console.error` / unhandled errors, and supports pasted/selected compressed screenshot attachments (`sitenote show <id> --save-attachments ./dir`).
+- **Live updates & production hardening** — Built-in Server-Sent Events (`GET /api/events`), sliding-window write rate limiting, payload size caps, and optional pluggable auth (anonymous/guest, Bearer/HMAC signed tokens, cookies, or trusted proxy headers).
+
 ## Quickstart
 
 ```bash
@@ -61,7 +68,7 @@ initSiteNote({
 
 ## Deploying or Embedding the Backend
 
-### Option A: Standalone server (SQLite or JSON)
+### Option A: Standalone server (SQLite, JSON, or Docker)
 
 ```bash
 # SQLite (default, WAL mode -> .sitenote/comments.db)
@@ -69,7 +76,16 @@ npx sitenote serve --port 4747
 
 # Human-readable JSON file (-> .sitenote/comments.json)
 npx sitenote serve --port 4747 --storage json
+
+# With stateless HS256 signed Bearer tokens (minted via `signHmacToken`)
+SITENOTE_HMAC_SECRET="your-secret" npx sitenote serve --port 4747
+
+# Docker (persisting SQLite DB to a volume)
+docker build -t sitenote .
+docker run -p 4747:4747 -v sitenote-data:/data sitenote
 ```
+
+See also the drop-in Next.js App Router example in [`examples/nextjs-route.ts`](examples/nextjs-route.ts).
 
 ### Option B: Embed into your own Node / Next.js / Hono / Worker backend
 

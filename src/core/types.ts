@@ -31,6 +31,7 @@ export interface SourceHint {
   component?: string;
   file?: string;
   line?: number;
+  framework?: "react" | "vue" | "svelte" | "attribute";
 }
 
 export interface ElementTarget {
@@ -62,6 +63,24 @@ export interface PageTarget {
 
 export type CommentTarget = ElementTarget | PageTarget;
 
+export interface DiagnosticError {
+  kind: "console.error" | "window.error" | "unhandledrejection" | "fetch";
+  message: string;
+  timestamp: string;
+  source?: string;
+}
+
+export interface CommentAttachment {
+  id?: string;
+  kind: "image";
+  mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  /** Data URL (data:image/...;base64,...) */
+  dataUrl: string;
+  name?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ClientContext {
   url: string;
   viewport: {
@@ -70,6 +89,7 @@ export interface ClientContext {
   };
   deviceType: DeviceType;
   userAgent?: string;
+  recentErrors?: DiagnosticError[];
 }
 
 export interface CommentReply {
@@ -91,6 +111,7 @@ export interface Comment {
   status: CommentStatus;
   author: CommentAuthor;
   environment?: ClientContext;
+  attachments?: CommentAttachment[];
   replies: CommentReply[];
   metadata?: Record<string, unknown>;
   createdAt: string;
@@ -108,6 +129,7 @@ export interface CreateCommentInput {
   /** Optional client-supplied guest/display author; verified server auth takes precedence */
   author?: Partial<CommentAuthor>;
   environment?: ClientContext;
+  attachments?: CommentAttachment[];
   metadata?: Record<string, unknown>;
 }
 
@@ -130,6 +152,12 @@ export interface ListCommentsFilter {
   limit?: number;
   since?: string;
 }
+
+export type SiteNoteEvent =
+  | { type: "comment.created"; timestamp: string; comment: Comment }
+  | { type: "comment.updated"; timestamp: string; comment: Comment }
+  | { type: "comment.replied"; timestamp: string; comment: Comment; reply: CommentReply }
+  | { type: "comment.deleted"; timestamp: string; id: string };
 
 /**
  * Storage contract implemented by SqliteStore, JsonFileStore, or custom host-app databases.
@@ -185,5 +213,23 @@ export class SiteNoteAuthError extends Error {
     super(message);
     this.name = "SiteNoteAuthError";
     this.statusCode = statusCode;
+  }
+}
+
+export class SiteNotePayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor(message = "Request payload too large") {
+    super(message);
+    this.name = "SiteNotePayloadTooLargeError";
+  }
+}
+
+export class SiteNoteRateLimitError extends Error {
+  readonly statusCode = 429;
+  readonly retryAfterSeconds: number;
+  constructor(message = "Too many requests", retryAfterSeconds = 60) {
+    super(message);
+    this.name = "SiteNoteRateLimitError";
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }

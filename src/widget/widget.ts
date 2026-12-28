@@ -1,13 +1,20 @@
 import type {
   ClientContext,
   Comment,
+  CommentAttachment,
   CommentAuthor,
   CommentStatus,
   CommentTarget,
   DeviceType,
   ElementTarget,
+  SiteNoteEvent,
 } from "../core/index.js";
 import { SiteNoteClient, type SiteNoteClientConfig, type UserProvider } from "./client.js";
+import {
+  compressImageAttachment,
+  ensureDiagnosticsInstalled,
+  getRecentDiagnostics,
+} from "./diagnostics.js";
 import {
   buildElementTarget,
   describeElementCompact,
@@ -28,6 +35,12 @@ export interface SiteNoteWidgetConfig extends SiteNoteClientConfig {
   theme?: "auto" | "light" | "dark";
   /** Show anchored pins on elements by default (default: true). */
   showPinsByDefault?: boolean;
+  /** Subscribe to live SSE updates from GET {endpoint}/events (default: true). */
+  liveUpdates?: boolean;
+  /** Capture recent console.error & unhandled errors for agent context (default: true). */
+  captureDiagnostics?: boolean;
+  /** Enable Alt+C keyboard shortcut to toggle element picking (default: true). */
+  enableShortcut?: boolean;
   /** Optional custom metadata attached to every submitted comment. */
   metadata?: Record<string, unknown> | (() => Record<string, unknown>);
 }
@@ -35,6 +48,7 @@ export interface SiteNoteWidgetConfig extends SiteNoteClientConfig {
 type FilterTab = "open" | "resolved" | "all";
 
 const GUEST_NAME_STORAGE_KEY = "sitenote:guestName";
+const DEEP_LINK_PARAM = "sitenote";
 
 function detectDeviceType(): DeviceType {
   const w = window.innerWidth;
@@ -65,6 +79,12 @@ function authorDisplayName(author: CommentAuthor): string {
   return "Anonymous";
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
 const BaseHTMLElement: typeof HTMLElement =
   typeof HTMLElement !== "undefined"
     ? HTMLElement
@@ -79,16 +99,23 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
   private isOpen = false;
   private isPicking = false;
   private showPins = true;
+  private liveConnected = false;
   private filterTab: FilterTab = "open";
   private activeCommentId: string | null = null;
   private composerTarget: CommentTarget | null = null;
+  private composerAttachments: CommentAttachment[] = [];
+  private composerDraft = "";
+  private pickedElementTrail: Element[] = [];
+  private pickedElementIndex = -1;
   private replyOpenId: string | null = null;
+  private copiedCommentId: string | null = null;
   private loading = false;
   private submitting = false;
   private errorMessage: string | null = null;
   private resolvedUser: Partial<CommentAuthor> | null = null;
   private currentPagePath = "";
   private guestName = "";
+  private deepLinkHandled = false;
 
   private overlayEl!: HTMLDivElement;
   private highlightEl!: HTMLDivElement;
@@ -99,6 +126,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
   private panelEl!: HTMLDivElement;
   private launcherEl!: HTMLDivElement;
 
+  private eventSource: EventSource | null = null;
   private rafId: number | null = null;
   private highlightTimer: number | null = null;
   private navIntervalId: number | null = null;
@@ -134,6 +162,9 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     window.addEventListener("popstate", this.handleRouteChange);
     window.addEventListener("hashchange", this.handleRouteChange);
     window.addEventListener("keydown", this.handleKeyDown);
+    window.visualViewport?.addEventListener("resize", this.syncVisualViewport);
+    window.visualViewport?.addEventListener("scroll", this.syncVisualViewport);
+    this.syncVisualViewport();
 
     this.navIntervalId = window.setInterval(() => {
       const nextKey = this.computePagePath();
@@ -145,11 +176,14 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
 
   disconnectedCallback(): void {
     this.stopPicking();
+    this.disconnectLiveEvents();
     window.removeEventListener("scroll", this.schedulePinSync, true);
     window.removeEventListener("resize", this.schedulePinSync);
     window.removeEventListener("popstate", this.handleRouteChange);
     window.removeEventListener("hashchange", this.handleRouteChange);
     window.removeEventListener("keydown", this.handleKeyDown);
+    window.visualViewport?.removeEventListener("resize", this.syncVisualViewport);
+    window.visualViewport?.removeEventListener("scroll", this.syncVisualViewport);
     if (this.navIntervalId !== null) {
       window.clearInterval(this.navIntervalId);
       this.navIntervalId = null;
@@ -167,8 +201,14 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       position: "bottom-right",
       theme: "auto",
       showPinsByDefault: true,
+      liveUpdates: true,
+      captureDiagnostics: true,
+      enableShortcut: true,
       ...config,
     };
+    if (this.config.captureDiagnostics) {
+      ensureDiagnosticsInstalled();
+    }
     this.showPins = this.config.showPinsByDefault ?? true;
     this.setAttribute("data-theme", this.config.theme ?? "auto");
     this.setAttribute("data-position", this.config.position ?? "bottom-right");
@@ -179,7 +219,8 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     });
     this.currentPagePath = this.computePagePath();
     void this.resolveCurrentUser();
-    void this.refresh();
+    void this.refresh().then(() => this.applyDeepLinkIfPresent());
+    this.connectLiveEvents();
   }
 
   open(): void {
@@ -191,7 +232,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
 
   close(): void {
     this.isOpen = false;
-    this.composerTarget = null;
+    this.clearComposer();
     this.replyOpenId = null;
     this.render();
   }
@@ -200,7 +241,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     if (this.isPicking) return;
     this.isPicking = true;
     this.isOpen = false;
-    this.composerTarget = null;
+    this.clearComposer();
     this.touchStartPoint = null;
 
     document.addEventListener("pointermove", this.handlePickPointerMove, true);
@@ -238,6 +279,102 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       this.render();
       this.syncPins();
     }
+  }
+
+  private clearComposer(): void {
+    this.composerTarget = null;
+    this.composerAttachments = [];
+    this.composerDraft = "";
+    this.pickedElementTrail = [];
+    this.pickedElementIndex = -1;
+  }
+
+  private syncVisualViewport = (): void => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const kbOffset = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop));
+    this.style.setProperty("--sn-kb-offset", `${Math.round(kbOffset)}px`);
+    this.style.setProperty("--sn-vv-height", `${Math.max(240, Math.round(vv.height * 0.86))}px`);
+  };
+
+  private connectLiveEvents(): void {
+    this.disconnectLiveEvents();
+    if (!this.config?.liveUpdates || typeof EventSource === "undefined") return;
+
+    const base = this.config.endpoint.replace(/\/+$/, "");
+    const qs = new URLSearchParams({ pagePath: this.computePagePath() });
+    try {
+      const es = new EventSource(`${base}/events?${qs.toString()}`, {
+        withCredentials: this.config.credentials === "include",
+      });
+
+      es.onopen = () => {
+        this.liveConnected = true;
+        if (this.isOpen) this.render();
+      };
+
+      es.onerror = () => {
+        this.liveConnected = false;
+        if (this.isOpen) this.render();
+      };
+
+      const onEvent = (raw: MessageEvent) => {
+        try {
+          const ev = JSON.parse(raw.data) as SiteNoteEvent;
+          this.applyLiveEvent(ev);
+        } catch {
+          // Ignore malformed event payloads
+        }
+      };
+
+      es.addEventListener("comment.created", onEvent);
+      es.addEventListener("comment.updated", onEvent);
+      es.addEventListener("comment.replied", onEvent);
+      es.addEventListener("comment.deleted", onEvent);
+      this.eventSource = es;
+    } catch {
+      this.liveConnected = false;
+    }
+  }
+
+  private disconnectLiveEvents(): void {
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    this.liveConnected = false;
+  }
+
+  private applyLiveEvent(ev: SiteNoteEvent): void {
+    if (ev.type === "comment.created") {
+      if (this.comments.some((c) => c.id === ev.comment.id)) return;
+      this.comments = [ev.comment, ...this.comments];
+    } else if (ev.type === "comment.updated" || ev.type === "comment.replied") {
+      const exists = this.comments.some((c) => c.id === ev.comment.id);
+      this.comments = exists
+        ? this.comments.map((c) => (c.id === ev.comment.id ? ev.comment : c))
+        : [ev.comment, ...this.comments];
+    } else if (ev.type === "comment.deleted") {
+      this.comments = this.comments.filter((c) => c.id !== ev.id);
+    }
+    this.render();
+    this.syncPins();
+  }
+
+  private applyDeepLinkIfPresent(): void {
+    if (this.deepLinkHandled) return;
+    const params = new URLSearchParams(window.location.search);
+    const linkedId = params.get(DEEP_LINK_PARAM);
+    if (!linkedId) return;
+
+    const match = this.comments.find((c) => c.id === linkedId || c.id.startsWith(linkedId));
+    if (!match) return;
+    this.deepLinkHandled = true;
+    if (match.status === "resolved" && this.filterTab === "open") {
+      this.filterTab = "all";
+    }
+    this.isOpen = true;
+    this.focusCommentElement(match);
   }
 
   private buildShell(): void {
@@ -404,10 +541,36 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
   private selectPickedElement(el: Element, point: { clientX: number; clientY: number }): void {
     const target = buildElementTarget(el, point);
     this.stopPicking();
+    this.pickedElementTrail = [el];
+    this.pickedElementIndex = 0;
     this.showHighlight(el, true);
     this.composerTarget = target;
     this.isOpen = true;
     void this.resolveCurrentUser().then(() => this.render());
+    this.render();
+  }
+
+  private nudgeToParent(): void {
+    const current = this.pickedElementTrail[this.pickedElementIndex];
+    const parent = current?.parentElement;
+    if (!parent || parent === document.body || parent === document.documentElement) return;
+    if (this.isOwnElement(parent)) return;
+
+    this.pickedElementTrail = this.pickedElementTrail.slice(0, this.pickedElementIndex + 1);
+    this.pickedElementTrail.push(parent);
+    this.pickedElementIndex += 1;
+    this.composerTarget = buildElementTarget(parent);
+    this.showHighlight(parent, true);
+    this.render();
+  }
+
+  private nudgeToChild(): void {
+    if (this.pickedElementIndex <= 0) return;
+    this.pickedElementIndex -= 1;
+    const child = this.pickedElementTrail[this.pickedElementIndex];
+    if (!child) return;
+    this.composerTarget = buildElementTarget(child);
+    this.showHighlight(child, true);
     this.render();
   }
 
@@ -418,12 +581,31 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       } else if (this.isOpen) {
         this.close();
       }
+      return;
+    }
+
+    if (
+      this.config?.enableShortcut !== false &&
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      e.key.toLowerCase() === "c" &&
+      !isEditableTarget(e.target)
+    ) {
+      e.preventDefault();
+      if (this.isPicking) {
+        this.stopPicking();
+      } else {
+        this.startPicking();
+      }
     }
   };
 
   private handleRouteChange = (): void => {
     this.currentPagePath = this.computePagePath();
     this.activeCommentId = null;
+    this.connectLiveEvents();
     void this.refresh();
   };
 
@@ -503,6 +685,43 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     this.render();
   }
 
+  private async attachImageFiles(files: Iterable<Blob>): Promise<void> {
+    this.errorMessage = null;
+    for (const blob of files) {
+      if (this.composerAttachments.length >= 2) {
+        this.errorMessage = "Up to 2 image attachments per comment.";
+        break;
+      }
+      try {
+        const name = blob instanceof File ? blob.name : undefined;
+        const compressed = await compressImageAttachment(blob, name);
+        this.composerAttachments = [...this.composerAttachments, compressed];
+      } catch (err) {
+        this.errorMessage = err instanceof Error ? err.message : "Failed to attach image";
+      }
+    }
+    this.render();
+  }
+
+  private async copyShareLink(comment: Comment): Promise<void> {
+    const shareUrl = new URL(window.location.href);
+    shareUrl.searchParams.set(DEEP_LINK_PARAM, comment.id.slice(0, 8));
+    try {
+      await navigator.clipboard.writeText(shareUrl.toString());
+      this.copiedCommentId = comment.id;
+      this.render();
+      window.setTimeout(() => {
+        if (this.copiedCommentId === comment.id) {
+          this.copiedCommentId = null;
+          this.render();
+        }
+      }, 1500);
+    } catch {
+      // Fallback: update URL bar so user can copy directly
+      window.history.replaceState(null, "", shareUrl.toString());
+    }
+  }
+
   private async submitComment(body: string, guestNameInput?: string): Promise<void> {
     if (!this.client || !this.composerTarget || !body.trim() || this.submitting) return;
     this.submitting = true;
@@ -521,11 +740,15 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
         }
       }
 
+      const recentErrors =
+        this.config?.captureDiagnostics !== false ? getRecentDiagnostics() : undefined;
+
       const environment: ClientContext = {
         url: window.location.href,
         viewport: { width: window.innerWidth, height: window.innerHeight },
         deviceType: detectDeviceType(),
         userAgent: navigator.userAgent,
+        ...(recentErrors?.length ? { recentErrors } : {}),
       };
 
       const author: Partial<CommentAuthor> | undefined = user
@@ -547,12 +770,15 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
         body: body.trim(),
         ...(author ? { author } : {}),
         environment,
+        ...(this.composerAttachments.length > 0 ? { attachments: this.composerAttachments } : {}),
         ...(metadata ? { metadata } : {}),
       });
 
-      this.comments = [created, ...this.comments];
+      if (!this.comments.some((c) => c.id === created.id)) {
+        this.comments = [created, ...this.comments];
+      }
       this.activeCommentId = created.id;
-      this.composerTarget = null;
+      this.clearComposer();
       if (this.filterTab === "resolved") {
         this.filterTab = "open";
       }
@@ -629,7 +855,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     const pickQuickBtn = document.createElement("button");
     pickQuickBtn.type = "button";
     pickQuickBtn.className = "sn-fab sn-fab-primary";
-    pickQuickBtn.title = "Pick an element on this page to comment on";
+    pickQuickBtn.title = "Pick an element on this page (Alt+C)";
     pickQuickBtn.textContent = "+ Note";
     pickQuickBtn.addEventListener("click", () => this.startPicking());
 
@@ -667,6 +893,12 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     const title = document.createElement("div");
     title.className = "sn-title";
     title.textContent = "SiteNote";
+    if (this.liveConnected) {
+      const dot = document.createElement("span");
+      dot.className = "sn-live-dot";
+      dot.title = "Live updates connected";
+      title.appendChild(dot);
+    }
     const pathTag = document.createElement("span");
     pathTag.className = "sn-tag";
     pathTag.textContent = this.computePagePath();
@@ -721,6 +953,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     pageCommentBtn.className = "sn-btn";
     pageCommentBtn.textContent = "+ Page Note";
     pageCommentBtn.addEventListener("click", () => {
+      this.clearComposer();
       this.composerTarget = {
         mode: "page",
         scrollPosition: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
@@ -775,7 +1008,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
         empty.className = "sn-empty";
         empty.textContent =
           this.filterTab === "open"
-            ? "No open comments on this page yet. Tap “Pick Element” or “+ Page Note” to leave feedback."
+            ? "No open comments on this page yet. Tap “Pick Element” (Alt+C) or “+ Page Note” to leave feedback."
             : "No comments match this filter.";
         bodyEl.appendChild(empty);
       } else {
@@ -799,24 +1032,75 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       target.mode === "element"
         ? `<${target.tagName}> ${target.selector}`
         : "Page-level comment";
+
+    const nudgeGroup = document.createElement("div");
+    nudgeGroup.className = "sn-nudge-group";
+
+    if (target.mode === "element" && this.pickedElementIndex >= 0) {
+      const curEl = this.pickedElementTrail[this.pickedElementIndex];
+      const hasParent =
+        curEl?.parentElement &&
+        curEl.parentElement !== document.body &&
+        curEl.parentElement !== document.documentElement;
+      if (hasParent) {
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "sn-nudge-btn";
+        upBtn.title = "Select parent element";
+        upBtn.textContent = "↑ Parent";
+        upBtn.addEventListener("click", () => this.nudgeToParent());
+        nudgeGroup.appendChild(upBtn);
+      }
+      if (this.pickedElementIndex > 0) {
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "sn-nudge-btn";
+        downBtn.title = "Return to inner element";
+        downBtn.textContent = "↓";
+        downBtn.addEventListener("click", () => this.nudgeToChild());
+        nudgeGroup.appendChild(downBtn);
+      }
+    }
+
     const clearBtn = document.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "sn-link-btn";
     clearBtn.textContent = "Cancel";
     clearBtn.addEventListener("click", () => {
-      this.composerTarget = null;
+      this.clearComposer();
       this.render();
     });
-    chip.append(chipCode, clearBtn);
+    nudgeGroup.appendChild(clearBtn);
+    chip.append(chipCode, nudgeGroup);
 
     const textarea = document.createElement("textarea");
     textarea.className = "sn-textarea";
     textarea.placeholder =
       target.mode === "element"
-        ? "What should change on this element?"
-        : "Leave a note about this page…";
+        ? "What should change? (Paste a screenshot or click + Image)"
+        : "Leave a note about this page… (Paste a screenshot or click + Image)";
+    textarea.value = this.composerDraft;
     textarea.required = true;
     textarea.disabled = this.submitting;
+    textarea.addEventListener("input", () => {
+      this.composerDraft = textarea.value;
+    });
+
+    textarea.addEventListener("paste", (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const images: Blob[] = [];
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) images.push(file);
+        }
+      }
+      if (images.length > 0) {
+        e.preventDefault();
+        void this.attachImageFiles(images);
+      }
+    });
 
     let nameInput: HTMLInputElement | null = null;
     if (!this.resolvedUser && this.config?.allowAnonymous !== false) {
@@ -828,16 +1112,39 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       nameInput.disabled = this.submitting;
     }
 
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = "image/png,image/jpeg,image/webp,image/gif";
+    fileInput.style.display = "none";
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files.length > 0) {
+        void this.attachImageFiles(Array.from(fileInput.files));
+        fileInput.value = "";
+      }
+    });
+
     const footer = document.createElement("div");
     footer.className = "sn-composer-footer";
+
+    const leftGroup = document.createElement("div");
+    leftGroup.className = "sn-composer-left";
+
+    const attachBtn = document.createElement("button");
+    attachBtn.type = "button";
+    attachBtn.className = "sn-btn sn-btn-sm";
+    attachBtn.textContent = "+ Image";
+    attachBtn.disabled = this.submitting || this.composerAttachments.length >= 2;
+    attachBtn.addEventListener("click", () => fileInput.click());
 
     const authorPill = document.createElement("span");
     authorPill.className = "sn-author-pill";
     if (this.resolvedUser) {
-      authorPill.textContent = `Signed in as ${this.resolvedUser.name || this.resolvedUser.email || this.resolvedUser.id || "User"}`;
+      authorPill.textContent = `${this.resolvedUser.name || this.resolvedUser.email || this.resolvedUser.id || "Signed in"}`;
     } else {
-      authorPill.textContent = "Posting as guest / anonymous";
+      authorPill.textContent = "Guest / anonymous";
     }
+
+    leftGroup.append(attachBtn, authorPill);
 
     const submitBtn = document.createElement("button");
     submitBtn.type = "submit";
@@ -845,7 +1152,7 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     submitBtn.textContent = this.submitting ? "Posting…" : "Post Comment";
     submitBtn.disabled = this.submitting;
 
-    footer.append(authorPill, submitBtn);
+    footer.append(leftGroup, submitBtn);
 
     textarea.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -859,7 +1166,32 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
       void this.submitComment(textarea.value, nameInput?.value);
     });
 
-    form.append(chip, textarea);
+    form.append(chip, textarea, fileInput);
+
+    if (this.composerAttachments.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "sn-attachments-row";
+      this.composerAttachments.forEach((att, idx) => {
+        const wrap = document.createElement("div");
+        wrap.className = "sn-thumb-wrap";
+        const img = document.createElement("img");
+        img.src = att.dataUrl;
+        img.alt = att.name || "Attachment";
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "sn-thumb-remove";
+        rm.title = "Remove image";
+        rm.textContent = "✕";
+        rm.addEventListener("click", () => {
+          this.composerAttachments = this.composerAttachments.filter((_, i) => i !== idx);
+          this.render();
+        });
+        wrap.append(img, rm);
+        strip.appendChild(wrap);
+      });
+      form.appendChild(strip);
+    }
+
     if (nameInput) form.appendChild(nameInput);
     form.appendChild(footer);
 
@@ -902,13 +1234,28 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     card.appendChild(top);
 
     if (comment.target.mode === "element") {
+      const targetRow = document.createElement("div");
+      targetRow.className = "sn-card-target-row";
+
+      const targetEl = findElementForTarget(comment.target);
       const targetBtn = document.createElement("button");
       targetBtn.type = "button";
       targetBtn.className = "sn-card-target";
       targetBtn.textContent = `⌖ <${comment.target.tagName}> ${comment.target.selector}`;
-      targetBtn.title = "Scroll to and highlight target element";
+      targetBtn.title = targetEl
+        ? "Scroll to and highlight target element"
+        : "Target element is currently not present on this page";
       targetBtn.addEventListener("click", () => this.focusCommentElement(comment));
-      card.appendChild(targetBtn);
+      targetRow.appendChild(targetBtn);
+
+      if (!targetEl) {
+        const orphanTag = document.createElement("span");
+        orphanTag.className = "sn-tag sn-tag-warn";
+        orphanTag.textContent = "Element not found";
+        targetRow.appendChild(orphanTag);
+      }
+
+      card.appendChild(targetRow);
     } else {
       const pageTag = document.createElement("span");
       pageTag.className = "sn-tag";
@@ -921,6 +1268,24 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     body.className = "sn-card-body";
     body.textContent = comment.body;
     card.appendChild(body);
+
+    if (comment.attachments && comment.attachments.length > 0) {
+      const gallery = document.createElement("div");
+      gallery.className = "sn-card-attachments";
+      for (const att of comment.attachments) {
+        const link = document.createElement("a");
+        link.href = att.dataUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = att.name || "Open attachment";
+        const img = document.createElement("img");
+        img.src = att.dataUrl;
+        img.alt = att.name || "Comment attachment";
+        link.appendChild(img);
+        gallery.appendChild(link);
+      }
+      card.appendChild(gallery);
+    }
 
     if (comment.replies.length > 0) {
       const repliesEl = document.createElement("div");
@@ -978,7 +1343,13 @@ export class SiteNoteWidgetElement extends BaseHTMLElement {
     resolveBtn.textContent = comment.status === "open" ? "Resolve" : "Reopen";
     resolveBtn.addEventListener("click", () => void this.toggleStatus(comment));
 
-    actions.append(replyBtn, resolveBtn);
+    const shareBtn = document.createElement("button");
+    shareBtn.type = "button";
+    shareBtn.className = "sn-link-btn";
+    shareBtn.textContent = this.copiedCommentId === comment.id ? "Copied!" : "Copy link";
+    shareBtn.addEventListener("click", () => void this.copyShareLink(comment));
+
+    actions.append(replyBtn, resolveBtn, shareBtn);
     card.appendChild(actions);
 
     return card;

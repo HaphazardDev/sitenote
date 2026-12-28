@@ -15,9 +15,24 @@ Health check.
   "ok": true,
   "storage": "sqlite",
   "version": "0.1.0",
-  "authRequired": false
+  "authRequired": false,
+  "liveEvents": true
 }
 ```
+
+---
+
+### `GET {base}/events` *(optional, for real-time updates)*
+Server-Sent Events (`text/event-stream`) stream emitting comment lifecycle updates in real time.
+
+**Query Parameters (optional)**
+- `pagePath`: filter stream to a single route (e.g. `/pricing`)
+
+**Event Types**
+- `event: comment.created` → `{ "type": "comment.created", "timestamp": "...", "comment": Comment }`
+- `event: comment.updated` → `{ "type": "comment.updated", "timestamp": "...", "comment": Comment }`
+- `event: comment.replied` → `{ "type": "comment.replied", "timestamp": "...", "comment": Comment, "reply": CommentReply }`
+- `event: comment.deleted` → `{ "type": "comment.deleted", "timestamp": "...", "id": "..." }`
 
 ---
 

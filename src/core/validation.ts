@@ -1,9 +1,12 @@
 import {
+  type CommentAttachment,
   type CommentAuthor,
   type CommentStatus,
   type CommentTarget,
   type CreateCommentInput,
   type CreateReplyInput,
+  type DiagnosticError,
+  type SourceHint,
   type UpdateCommentInput,
   SiteNoteValidationError,
 } from "./types.js";
@@ -11,6 +14,21 @@ import {
 const MAX_BODY_LENGTH = 10_000;
 const MAX_SNIPPET_LENGTH = 500;
 const MAX_SELECTOR_LENGTH = 1_000;
+const MAX_ATTACHMENTS = 2;
+const MAX_ATTACHMENT_DATA_URL_LENGTH = 360_000;
+const ALLOWED_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+const ALLOWED_DIAGNOSTIC_KINDS = new Set([
+  "console.error",
+  "window.error",
+  "unhandledrejection",
+  "fetch",
+]);
+const ALLOWED_FRAMEWORKS = new Set(["react", "vue", "svelte", "attribute"]);
 
 export function normalizePagePath(pageUrl: string, explicitPath?: string): string {
   if (explicitPath && explicitPath.trim().length > 0) {
@@ -50,6 +68,75 @@ export function normalizeGuestAuthor(raw?: Partial<CommentAuthor>): CommentAutho
     };
   }
   return { kind: "anonymous" };
+}
+
+function validateAttachments(raw: unknown): CommentAttachment[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new SiteNoteValidationError("attachments must be an array");
+  }
+  if (raw.length > MAX_ATTACHMENTS) {
+    throw new SiteNoteValidationError(`At most ${MAX_ATTACHMENTS} attachments are allowed per comment`);
+  }
+
+  const out: CommentAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") {
+      throw new SiteNoteValidationError("Invalid attachment object");
+    }
+    const a = item as Record<string, unknown>;
+    if (a.kind !== "image") {
+      throw new SiteNoteValidationError("Only 'image' attachments are supported");
+    }
+    if (typeof a.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(a.mimeType)) {
+      throw new SiteNoteValidationError("Unsupported image attachment mimeType");
+    }
+    if (
+      typeof a.dataUrl !== "string" ||
+      !a.dataUrl.startsWith(`data:${a.mimeType};base64,`)
+    ) {
+      throw new SiteNoteValidationError("Attachment dataUrl must match its base64 image mimeType");
+    }
+    if (a.dataUrl.length > MAX_ATTACHMENT_DATA_URL_LENGTH) {
+      throw new SiteNoteValidationError("Image attachment exceeds maximum allowed size");
+    }
+
+    out.push({
+      ...(typeof a.id === "string" && a.id.trim() ? { id: a.id.trim().slice(0, 64) } : {}),
+      kind: "image",
+      mimeType: a.mimeType as CommentAttachment["mimeType"],
+      dataUrl: a.dataUrl,
+      ...(typeof a.name === "string" ? { name: truncate(a.name, 120) } : {}),
+      ...(typeof a.width === "number" && a.width > 0 ? { width: Math.round(a.width) } : {}),
+      ...(typeof a.height === "number" && a.height > 0 ? { height: Math.round(a.height) } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateRecentErrors(raw: unknown): DiagnosticError[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: DiagnosticError[] = [];
+  for (const item of raw.slice(-10)) {
+    if (!item || typeof item !== "object") continue;
+    const e = item as Record<string, unknown>;
+    const kind =
+      typeof e.kind === "string" && ALLOWED_DIAGNOSTIC_KINDS.has(e.kind)
+        ? (e.kind as DiagnosticError["kind"])
+        : "console.error";
+    const message = truncate(typeof e.message === "string" ? e.message : undefined, 400);
+    if (!message) continue;
+    out.push({
+      kind,
+      message,
+      timestamp:
+        typeof e.timestamp === "string" && e.timestamp.length <= 64
+          ? e.timestamp
+          : new Date().toISOString(),
+      ...(typeof e.source === "string" ? { source: truncate(e.source, 200) } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function validateTarget(raw: unknown): CommentTarget {
@@ -100,14 +187,20 @@ function validateTarget(raw: unknown): CommentTarget {
         : undefined;
 
     const sh = t.sourceHint as Record<string, unknown> | undefined;
-    const sourceHint =
-      sh && typeof sh === "object"
-        ? {
-            ...(typeof sh.component === "string" ? { component: truncate(sh.component, 120) } : {}),
-            ...(typeof sh.file === "string" ? { file: truncate(sh.file, 300) } : {}),
-            ...(typeof sh.line === "number" ? { line: sh.line } : {}),
-          }
-        : undefined;
+    let sourceHint: SourceHint | undefined;
+    if (sh && typeof sh === "object") {
+      const candidate: SourceHint = {
+        ...(typeof sh.component === "string" ? { component: truncate(sh.component, 120) } : {}),
+        ...(typeof sh.file === "string" ? { file: truncate(sh.file, 300) } : {}),
+        ...(typeof sh.line === "number" && Number.isFinite(sh.line) ? { line: sh.line } : {}),
+        ...(typeof sh.framework === "string" && ALLOWED_FRAMEWORKS.has(sh.framework)
+          ? { framework: sh.framework as SourceHint["framework"] }
+          : {}),
+      };
+      if (candidate.component || candidate.file) {
+        sourceHint = candidate;
+      }
+    }
 
     return {
       mode: "element",
@@ -123,7 +216,7 @@ function validateTarget(raw: unknown): CommentTarget {
         : {}),
       ...(boundingBox ? { boundingBox } : {}),
       ...(relativePosition ? { relativePosition } : {}),
-      ...(sourceHint && Object.keys(sourceHint).length > 0 ? { sourceHint } : {}),
+      ...(sourceHint ? { sourceHint } : {}),
     };
   }
   throw new SiteNoteValidationError("target.mode must be 'page' or 'element'");
@@ -146,6 +239,7 @@ export function validateCreateCommentInput(raw: unknown): CreateCommentInput {
   }
 
   const target = validateTarget(obj.target);
+  const attachments = validateAttachments(obj.attachments);
   const pageUrl = obj.pageUrl.trim().slice(0, 2048);
   const pagePath = normalizePagePath(
     pageUrl,
@@ -166,11 +260,13 @@ export function validateCreateCommentInput(raw: unknown): CreateCommentInput {
           : width >= 640 && width < 1024
             ? "tablet"
             : "desktop";
+    const recentErrors = validateRecentErrors(env.recentErrors);
     environment = {
       url: typeof env.url === "string" ? env.url.slice(0, 2048) : pageUrl,
       viewport: { width, height },
       deviceType,
       ...(typeof env.userAgent === "string" ? { userAgent: env.userAgent.slice(0, 500) } : {}),
+      ...(recentErrors ? { recentErrors } : {}),
     };
   }
 
@@ -184,6 +280,7 @@ export function validateCreateCommentInput(raw: unknown): CreateCommentInput {
       ? { author: obj.author as Partial<CommentAuthor> }
       : {}),
     ...(environment ? { environment } : {}),
+    ...(attachments ? { attachments } : {}),
     ...(obj.metadata && typeof obj.metadata === "object" && !Array.isArray(obj.metadata)
       ? { metadata: obj.metadata as Record<string, unknown> }
       : {}),

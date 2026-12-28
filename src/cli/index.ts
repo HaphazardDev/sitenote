@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import {
   type Comment,
   type CommentStatus,
@@ -8,6 +9,7 @@ import {
 } from "../core/index.js";
 import {
   createConsoleLogHook,
+  createHmacTokenAuthResolver,
   createStaticTokenAuthResolver,
   createWebhookHook,
   JsonFileStore,
@@ -61,6 +63,33 @@ function stringFlag(flags: Record<string, string | boolean>, name: string): stri
   return typeof v === "string" ? v : undefined;
 }
 
+function extensionForMime(mime: string): string {
+  if (mime === "image/png") return "png";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/gif") return "gif";
+  return "jpg";
+}
+
+function saveCommentAttachments(comment: Comment, outDir: string): string[] {
+  if (!comment.attachments || comment.attachments.length === 0) return [];
+  const targetDir = resolve(outDir);
+  mkdirSync(targetDir, { recursive: true });
+  const saved: string[] = [];
+
+  comment.attachments.forEach((att, idx) => {
+    const comma = att.dataUrl.indexOf(",");
+    if (comma === -1) return;
+    const base64 = att.dataUrl.slice(comma + 1);
+    const ext = extensionForMime(att.mimeType);
+    const filename = `${comment.id.slice(0, 8)}-${idx + 1}.${ext}`;
+    const filePath = join(targetDir, filename);
+    writeFileSync(filePath, Buffer.from(base64, "base64"));
+    saved.push(filePath);
+  });
+
+  return saved;
+}
+
 function formatTable(comments: Comment[]): string {
   if (comments.length === 0) return "No matching comments.";
   const lines = comments.map((c) => {
@@ -91,7 +120,7 @@ Usage:
   sitenote reply <id-prefix> "<text>"          Reply to a comment
   sitenote resolve <id-prefix> [--note "..."]  Mark a comment resolved (optionally replying)
   sitenote reopen <id-prefix>                  Reopen a resolved comment
-  sitenote watch [options]                     Stream new comments as they arrive
+  sitenote watch [options]                     Stream new comments as they arrive (SSE or poll)
   sitenote serve [options]                     Start a local SiteNote server
 
 Common Source Options (auto-discovers .sitenote/comments.db or comments.json if omitted):
@@ -105,14 +134,16 @@ List / Show / Watch Options:
   --page <path>                  Filter by pagePath (e.g. /pricing)
   --limit <number>               Max results
   --format <prompt|json|table>   Output format (default: table for list, prompt for show)
+  --save-attachments <dir>       (show) Export image attachments to disk for agent inspection
   --author <name>                Author label for replies/resolution (default: Agent)
-  --interval <ms>                Poll interval for watch (default: 1000)
+  --interval <ms>                Poll interval for local file watch (default: 1000)
 
 Serve Options:
   --port <number>                Server port (default: 4747)
   --storage <sqlite|json>        Storage engine (default: sqlite)
   --data <path>                  Data file path
   --webhook <url>                Optional webhook URL for comment events
+  --hmac-secret <secret>         Verify HS256 signed Bearer tokens
   --demo-tokens                  Enable built-in demo Bearer tokens
 `);
 }
@@ -145,12 +176,15 @@ export async function runCli(
     const webhook = stringFlag(flags, "webhook");
     if (webhook) hooks.push(createWebhookHook({ url: webhook }));
 
-    const authResolver = flags["demo-tokens"]
-      ? createStaticTokenAuthResolver({
-          "demo-token-alice": { id: "usr_alice", name: "Alice Chen", email: "alice@example.com" },
-          "demo-token-bob": { id: "usr_bob", name: "Bob Rivera", email: "bob@example.com" },
-        })
-      : undefined;
+    const hmacSecret = stringFlag(flags, "hmac-secret") ?? process.env.SITENOTE_HMAC_SECRET;
+    const authResolver = hmacSecret
+      ? createHmacTokenAuthResolver(hmacSecret)
+      : flags["demo-tokens"]
+        ? createStaticTokenAuthResolver({
+            "demo-token-alice": { id: "usr_alice", name: "Alice Chen", email: "alice@example.com" },
+            "demo-token-bob": { id: "usr_bob", name: "Bob Rivera", email: "bob@example.com" },
+          })
+        : undefined;
 
     const running = await startSiteNoteServer({
       port,
@@ -163,6 +197,7 @@ export async function runCli(
 
     stdout(`SiteNote server running at ${running.url}`);
     stdout(`Storage: ${store.name} (${dataPath})`);
+    stdout(`Events:  ${running.url}/events (SSE)`);
     stdout("Press Ctrl+C to stop.");
 
     await new Promise<void>((resolveStop) => {
@@ -219,11 +254,27 @@ export async function runCli(
         stderr(`Comment not found: ${idPrefix}`);
         return 1;
       }
+      const saveDir = stringFlag(flags, "save-attachments");
+      const savedPaths = saveDir ? saveCommentAttachments(comment, saveDir) : [];
+
       const format = stringFlag(flags, "format") ?? "prompt";
       if (format === "json") {
-        stdout(JSON.stringify(comment, null, 2));
+        stdout(
+          JSON.stringify(
+            savedPaths.length > 0 ? { ...comment, savedAttachmentPaths: savedPaths } : comment,
+            null,
+            2,
+          ),
+        );
       } else {
         stdout(formatCommentForAgent(comment));
+        if (savedPaths.length > 0) {
+          stdout("");
+          stdout("**Saved Attachments:**");
+          for (const p of savedPaths) {
+            stdout(`- ${p}`);
+          }
+        }
       }
       return 0;
     }
@@ -279,8 +330,45 @@ export async function runCli(
       const intervalMs = Math.max(250, Number(stringFlag(flags, "interval") ?? 1000));
       const format = stringFlag(flags, "format") ?? "prompt";
       const pagePath = stringFlag(flags, "page");
-      const seen = new Set<string>();
 
+      const emitComment = (c: Comment) => {
+        if (format === "json") {
+          stdout(JSON.stringify(c));
+        } else {
+          stdout(formatCommentForAgent(c));
+          stdout("\n---\n");
+        }
+      };
+
+      // Prefer live SSE when connected to an HTTP endpoint
+      if (source.subscribe) {
+        const abort = new AbortController();
+        const stop = () => abort.abort();
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+        stderr(`Streaming live SSE events from ${source.description} (Ctrl+C to stop)...`);
+        try {
+          await source.subscribe(
+            { ...(pagePath ? { pagePath } : {}) },
+            (event) => {
+              if (event.type === "comment.created") {
+                emitComment(event.comment);
+              } else if (format === "json") {
+                stdout(JSON.stringify(event));
+              }
+            },
+            abort.signal,
+          );
+        } catch (err) {
+          if (!abort.signal.aborted) {
+            stderr(`SSE stream ended: ${err instanceof Error ? err.message : String(err)}`);
+            return 1;
+          }
+        }
+        return 0;
+      }
+
+      const seen = new Set<string>();
       if (!flags["from-start"]) {
         const existing = await source.list({
           status: "open",
@@ -301,12 +389,7 @@ export async function runCli(
             const fresh = comments.filter((c) => !seen.has(c.id)).reverse();
             for (const c of fresh) {
               seen.add(c.id);
-              if (format === "json") {
-                stdout(JSON.stringify(c));
-              } else {
-                stdout(formatCommentForAgent(c));
-                stdout("\n---\n");
-              }
+              emitComment(c);
             }
           } catch (err) {
             stderr(`Watch poll error: ${err instanceof Error ? err.message : String(err)}`);

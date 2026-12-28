@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import type { AuthResolver, CommentHook, CommentStore } from "../core/index.js";
-import { createStaticTokenAuthResolver } from "./auth.js";
+import { createHmacTokenAuthResolver, createStaticTokenAuthResolver } from "./auth.js";
 import { createConsoleLogHook, createWebhookHook } from "./hooks.js";
 import { startSiteNoteServer } from "./node-server.js";
 import { JsonFileStore } from "./stores/json.js";
@@ -43,6 +43,8 @@ Options:
   --base-path <path>        API base path (default: /api)
   --cors-origin <origin>    Allowed CORS origin (default: *)
   --webhook <url>           Optional webhook URL for comment events
+  --hmac-secret <secret>    Verify HS256 signed Bearer tokens (env: SITENOTE_HMAC_SECRET)
+  --max-body-bytes <bytes>  Max JSON payload size (default: 600000)
   --require-auth            Require valid Bearer token for writes
   --demo-tokens             Enable built-in demo Bearer tokens (e.g. demo-token-alice)
   --quiet                   Disable request console logging
@@ -57,6 +59,15 @@ Options:
   const corsOrigin = String(args["cors-origin"] ?? process.env.SITENOTE_CORS_ORIGIN ?? "*");
   const webhookUrl =
     typeof args.webhook === "string" ? args.webhook : process.env.SITENOTE_WEBHOOK_URL;
+  const hmacSecret =
+    typeof args["hmac-secret"] === "string"
+      ? args["hmac-secret"]
+      : process.env.SITENOTE_HMAC_SECRET;
+  const maxBodyBytes = args["max-body-bytes"]
+    ? Number(args["max-body-bytes"])
+    : process.env.SITENOTE_MAX_BODY_BYTES
+      ? Number(process.env.SITENOTE_MAX_BODY_BYTES)
+      : undefined;
   const requireAuth = Boolean(args["require-auth"] || process.env.SITENOTE_REQUIRE_AUTH === "true");
 
   const defaultDataFile =
@@ -82,8 +93,13 @@ Options:
 
   let authResolver: AuthResolver | undefined;
   const tokenEnv = process.env.SITENOTE_STATIC_TOKENS;
-  if (tokenEnv) {
-    const parsed = JSON.parse(tokenEnv) as Record<string, { id?: string; name?: string; email?: string }>;
+  if (hmacSecret) {
+    authResolver = createHmacTokenAuthResolver(hmacSecret);
+  } else if (tokenEnv) {
+    const parsed = JSON.parse(tokenEnv) as Record<
+      string,
+      { id?: string; name?: string; email?: string }
+    >;
     authResolver = createStaticTokenAuthResolver(parsed);
   } else if (args["demo-tokens"] || process.env.SITENOTE_DEMO_TOKENS === "true") {
     authResolver = createStaticTokenAuthResolver({
@@ -108,6 +124,7 @@ Options:
     hooks,
     authResolver,
     requireAuth,
+    ...(maxBodyBytes ? { maxBodyBytes } : {}),
     cors: {
       origin: corsOrigin,
       allowCredentials: corsOrigin !== "*",
@@ -117,6 +134,7 @@ Options:
   console.log(`SiteNote server listening at ${running.url}`);
   console.log(`  Storage: ${store.name} (${dataPath})`);
   console.log(`  Auth:    ${requireAuth ? "required" : "optional (anonymous/guest allowed)"}`);
+  console.log(`  Events:  ${running.url}/events (SSE)`);
   if (webhookUrl) {
     console.log(`  Webhook: ${webhookUrl}`);
   }

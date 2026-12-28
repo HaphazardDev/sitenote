@@ -7,6 +7,7 @@ import type {
   CommentReply,
   CommentStore,
   ListCommentsFilter,
+  SiteNoteEvent,
   UpdateCommentInput,
 } from "../core/index.js";
 import { JsonFileStore, SqliteStore } from "../server/index.js";
@@ -25,6 +26,11 @@ export interface CommentSource {
   getByIdOrPrefix(idOrPrefix: string): Promise<Comment | null>;
   reply(id: string, body: string, authorName?: string): Promise<Comment | null>;
   updateStatus(id: string, status: "open" | "resolved", authorName?: string): Promise<Comment | null>;
+  subscribe?(
+    filter: { pagePath?: string },
+    onEvent: (event: SiteNoteEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void>;
   close?(): Promise<void> | void;
 }
 
@@ -176,6 +182,59 @@ class HttpEndpointSource implements CommentSource {
       body: JSON.stringify({ status }),
     });
     return res.comment;
+  }
+
+  async subscribe(
+    filter: { pagePath?: string },
+    onEvent: (event: SiteNoteEvent) => void,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const qs = new URLSearchParams();
+    if (filter.pagePath) qs.set("pagePath", filter.pagePath);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+
+    const res = await fetch(`${this.baseUrl}/events${suffix}`, {
+      headers: {
+        accept: "text/event-stream",
+        ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
+      },
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`SSE subscription failed with HTTP ${res.status}`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    try {
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let splitIdx = buffer.indexOf("\n\n");
+        while (splitIdx !== -1) {
+          const frame = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+          const dataLines = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trim());
+          if (dataLines.length > 0) {
+            try {
+              onEvent(JSON.parse(dataLines.join("\n")) as SiteNoteEvent);
+            } catch {
+              // Ignore malformed SSE event
+            }
+          }
+          splitIdx = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }
 

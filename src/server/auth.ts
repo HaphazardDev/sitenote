@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import {
   type AuthResolver,
   type CommentAuthor,
@@ -47,6 +48,73 @@ export function createStaticTokenAuthResolver(
     const user = tokens[token];
     if (!user) return null;
     return { ...user, kind: "authenticated" };
+  });
+}
+
+export interface HmacTokenPayload {
+  id?: string;
+  name?: string;
+  email?: string;
+  avatarUrl?: string;
+  /** Expiration unix timestamp in seconds */
+  exp?: number;
+}
+
+/**
+ * Mints a compact zero-dependency HMAC-SHA256 signed token (`base64url(payload).base64url(sig)`)
+ * that a host app backend can issue to its logged-in users for a standalone SiteNote server.
+ */
+export function signHmacToken(
+  payload: HmacTokenPayload,
+  secret: string,
+  options?: { ttlSeconds?: number },
+): string {
+  const body: HmacTokenPayload = {
+    ...payload,
+    ...(options?.ttlSeconds && !payload.exp
+      ? { exp: Math.floor(Date.now() / 1000) + options.ttlSeconds }
+      : {}),
+  };
+  const encoded = Buffer.from(JSON.stringify(body), "utf8").toString("base64url");
+  const sig = createHmac("sha256", secret).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+
+/**
+ * Verifies Bearer tokens created with `signHmacToken` using constant-time comparison.
+ */
+export function createHmacTokenAuthResolver(secret: string): AuthResolver {
+  return createBearerAuthResolver((token) => {
+    const parts = token.split(".");
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    const expected = createHmac("sha256", secret).update(encoded).digest();
+    let provided: Buffer;
+    try {
+      provided = Buffer.from(sig, "base64url");
+    } catch {
+      return null;
+    }
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      return null;
+    }
+    try {
+      const payload = JSON.parse(
+        Buffer.from(encoded, "base64url").toString("utf8"),
+      ) as HmacTokenPayload;
+      if (typeof payload.exp === "number" && payload.exp < Math.floor(Date.now() / 1000)) {
+        return null;
+      }
+      return {
+        kind: "authenticated",
+        ...(payload.id ? { id: String(payload.id) } : {}),
+        ...(payload.name ? { name: String(payload.name) } : {}),
+        ...(payload.email ? { email: String(payload.email) } : {}),
+        ...(payload.avatarUrl ? { avatarUrl: String(payload.avatarUrl) } : {}),
+      };
+    } catch {
+      return null;
+    }
   });
 }
 

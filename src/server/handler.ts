@@ -7,9 +7,12 @@ import {
   type CommentReply,
   type CommentStore,
   type ListCommentsFilter,
+  type SiteNoteEvent,
   normalizeGuestAuthor,
   normalizePagePath,
   SiteNoteAuthError,
+  SiteNotePayloadTooLargeError,
+  SiteNoteRateLimitError,
   SiteNoteValidationError,
   validateCreateCommentInput,
   validateCreateReplyInput,
@@ -21,6 +24,15 @@ export interface CorsOptions {
   origin?: string | string[] | ((origin: string) => boolean);
   allowCredentials?: boolean;
   allowHeaders?: string[];
+}
+
+export interface RateLimitOptions {
+  /** Sliding window duration in ms (default: 60_000). */
+  windowMs?: number;
+  /** Maximum write requests per client key per window (default: 120). */
+  maxWrites?: number;
+  /** Custom client identifier extractor (defaults to x-forwarded-for / x-real-ip / "global"). */
+  keyGenerator?: (request: Request) => string;
 }
 
 export interface SiteNoteHandlerOptions {
@@ -37,9 +49,63 @@ export interface SiteNoteHandlerOptions {
   hooks?: CommentHook[];
   /** CORS configuration (enabled by default for easy cross-origin widget embedding). */
   cors?: CorsOptions | false;
+  /** Max JSON body size in bytes for write requests (default: 600_000 ~600 KB). */
+  maxBodyBytes?: number;
+  /** Sliding-window rate limit for write requests (set `false` to disable). */
+  rateLimit?: RateLimitOptions | false;
+  /** Heartbeat interval in ms for SSE connections (default: 25_000). */
+  sseHeartbeatMs?: number;
 }
 
 const DEFAULT_ALLOW_HEADERS = ["Content-Type", "Authorization", "X-Requested-With"];
+const DEFAULT_MAX_BODY_BYTES = 600_000;
+
+interface SseSubscriber {
+  pagePath?: string;
+  send: (event: SiteNoteEvent) => void;
+}
+
+class SlidingWindowRateLimiter {
+  private readonly hits = new Map<string, number[]>();
+  private readonly windowMs: number;
+  private readonly maxWrites: number;
+  private readonly keyGen: (req: Request) => string;
+
+  constructor(opts: RateLimitOptions) {
+    this.windowMs = opts.windowMs ?? 60_000;
+    this.maxWrites = opts.maxWrites ?? 120;
+    this.keyGen =
+      opts.keyGenerator ??
+      ((req) =>
+        req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+        req.headers.get("x-real-ip") ||
+        "local");
+  }
+
+  check(request: Request): void {
+    const key = this.keyGen(request);
+    const now = Date.now();
+    const cutoff = now - this.windowMs;
+    const timestamps = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    if (timestamps.length >= this.maxWrites) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfter = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
+      throw new SiteNoteRateLimitError(
+        `Rate limit exceeded. Try again in ${retryAfter}s.`,
+        retryAfter,
+      );
+    }
+    timestamps.push(now);
+    this.hits.set(key, timestamps);
+
+    // Occasional cleanup to avoid unbounded map growth
+    if (this.hits.size > 2000) {
+      for (const [k, list] of this.hits.entries()) {
+        if (list.every((t) => t <= cutoff)) this.hits.delete(k);
+      }
+    }
+  }
+}
 
 function buildCorsHeaders(request: Request, cors: CorsOptions | false | undefined): Headers {
   const headers = new Headers();
@@ -78,9 +144,19 @@ function buildCorsHeaders(request: Request, cors: CorsOptions | false | undefine
   return headers;
 }
 
-function jsonResponse(body: unknown, status: number, corsHeaders: Headers): Response {
+function jsonResponse(
+  body: unknown,
+  status: number,
+  corsHeaders: Headers,
+  extraHeaders?: Record<string, string>,
+): Response {
   const headers = new Headers(corsHeaders);
   headers.set("content-type", "application/json; charset=utf-8");
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
   return new Response(JSON.stringify(body), { status, headers });
 }
 
@@ -107,22 +183,58 @@ async function runHooks(
   }
 }
 
-async function parseJsonBody(request: Request): Promise<unknown> {
+async function parseJsonBody(request: Request, maxBytes: number): Promise<unknown> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength && Number(contentLength) > maxBytes) {
+    throw new SiteNotePayloadTooLargeError(`Request body exceeds limit of ${maxBytes} bytes`);
+  }
+
+  let text: string;
   try {
-    return await request.json();
+    text = await request.text();
+  } catch {
+    throw new SiteNoteValidationError("Failed to read request body");
+  }
+
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new SiteNotePayloadTooLargeError(`Request body exceeds limit of ${maxBytes} bytes`);
+  }
+
+  try {
+    return JSON.parse(text);
   } catch {
     throw new SiteNoteValidationError("Invalid JSON request body");
   }
 }
 
 /**
- * Framework-agnostic Web Fetch API handler implementing the SiteNote backend specification.
- * Drop into Next.js Route Handlers, Hono, Cloudflare Workers, Bun, Deno, or Node http via `toNodeHandler`.
+ * Framework-agnostic Web Fetch API handler implementing the SiteNote backend specification,
+ * including live Server-Sent Events (`GET /events`), optional rate limiting, and payload caps.
  */
 export function createSiteNoteHandler(
   options: SiteNoteHandlerOptions,
 ): (request: Request) => Promise<Response> {
   const basePath = options.basePath ?? "/api";
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const heartbeatMs = options.sseHeartbeatMs ?? 25_000;
+  const limiter =
+    options.rateLimit === false ? null : new SlidingWindowRateLimiter(options.rateLimit ?? {});
+  const subscribers = new Set<SseSubscriber>();
+
+  const broadcast = (event: SiteNoteEvent) => {
+    const eventPagePath =
+      event.type === "comment.deleted" ? undefined : event.comment.pagePath;
+    for (const sub of subscribers) {
+      if (sub.pagePath && eventPagePath && sub.pagePath !== eventPagePath) {
+        continue;
+      }
+      try {
+        sub.send(event);
+      } catch {
+        subscribers.delete(sub);
+      }
+    }
+  };
 
   const resolveAuthor = async (
     request: Request,
@@ -163,10 +275,86 @@ export function createSiteNoteHandler(
             storage: options.store.name,
             version: "0.1.0",
             authRequired: Boolean(options.requireAuth),
+            liveEvents: true,
           },
           200,
           corsHeaders,
         );
+      }
+
+      // GET /events (Server-Sent Events for live browser & agent streaming)
+      if (request.method === "GET" && routePath === "/events") {
+        if (options.requireAuthForReads) {
+          await resolveAuthor(request, undefined, true);
+        }
+        const pagePathParam = url.searchParams.get("pagePath") ?? undefined;
+        const filterPagePath = pagePathParam
+          ? normalizePagePath(pagePathParam, pagePathParam)
+          : undefined;
+
+        const encoder = new TextEncoder();
+        let subscriber: SseSubscriber | null = null;
+        let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+        const cleanup = () => {
+          if (heartbeatTimer !== null) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+          if (subscriber) {
+            subscribers.delete(subscriber);
+            subscriber = null;
+          }
+        };
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const safeEnqueue = (chunk: string) => {
+              try {
+                controller.enqueue(encoder.encode(chunk));
+              } catch {
+                cleanup();
+              }
+            };
+
+            subscriber = {
+              pagePath: filterPagePath,
+              send: (event) => {
+                safeEnqueue(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+              },
+            };
+            subscribers.add(subscriber);
+
+            safeEnqueue(`: connected\n\n`);
+            heartbeatTimer = setInterval(() => {
+              safeEnqueue(`: ping ${Date.now()}\n\n`);
+            }, heartbeatMs);
+            heartbeatTimer.unref?.();
+
+            request.signal?.addEventListener(
+              "abort",
+              () => {
+                cleanup();
+                try {
+                  controller.close();
+                } catch {
+                  // Already closed
+                }
+              },
+              { once: true },
+            );
+          },
+          cancel() {
+            cleanup();
+          },
+        });
+
+        const headers = new Headers(corsHeaders);
+        headers.set("content-type", "text/event-stream; charset=utf-8");
+        headers.set("cache-control", "no-cache, no-transform");
+        headers.set("connection", "keep-alive");
+        headers.set("x-accel-buffering", "no");
+        return new Response(stream, { status: 200, headers });
       }
 
       // GET /comments
@@ -196,9 +384,17 @@ export function createSiteNoteHandler(
         return jsonResponse({ comments }, 200, corsHeaders);
       }
 
+      // Apply write rate limiting for mutating requests
+      if (
+        limiter &&
+        (request.method === "POST" || request.method === "PATCH" || request.method === "DELETE")
+      ) {
+        limiter.check(request);
+      }
+
       // POST /comments
       if (request.method === "POST" && routePath === "/comments") {
-        const raw = await parseJsonBody(request);
+        const raw = await parseJsonBody(request, maxBodyBytes);
         const input = validateCreateCommentInput(raw);
         const author = await resolveAuthor(request, input.author, Boolean(options.requireAuth));
         const now = new Date().toISOString();
@@ -213,6 +409,14 @@ export function createSiteNoteHandler(
           status: "open",
           author,
           ...(input.environment ? { environment: input.environment } : {}),
+          ...(input.attachments?.length
+            ? {
+                attachments: input.attachments.map((a) => ({
+                  ...a,
+                  id: a.id || randomUUID(),
+                })),
+              }
+            : {}),
           replies: [],
           ...(input.metadata ? { metadata: input.metadata } : {}),
           createdAt: now,
@@ -220,6 +424,7 @@ export function createSiteNoteHandler(
         };
 
         const created = await options.store.create(comment);
+        broadcast({ type: "comment.created", timestamp: now, comment: created });
         await runHooks(options.hooks, (h) => h.onCommentCreated?.(created));
         return jsonResponse({ comment: created }, 201, corsHeaders);
       }
@@ -242,7 +447,7 @@ export function createSiteNoteHandler(
         }
 
         if (!isReplies && request.method === "PATCH") {
-          const raw = await parseJsonBody(request);
+          const raw = await parseJsonBody(request, maxBodyBytes);
           const patch = validateUpdateCommentInput(raw);
           const author = await resolveAuthor(request, undefined, Boolean(options.requireAuth));
           const updated = await options.store.update(id, {
@@ -252,6 +457,7 @@ export function createSiteNoteHandler(
           if (!updated) {
             return jsonResponse({ error: "Comment not found" }, 404, corsHeaders);
           }
+          broadcast({ type: "comment.updated", timestamp: updated.updatedAt, comment: updated });
           await runHooks(options.hooks, (h) => h.onCommentUpdated?.(updated));
           return jsonResponse({ comment: updated }, 200, corsHeaders);
         }
@@ -262,12 +468,13 @@ export function createSiteNoteHandler(
           if (!deleted) {
             return jsonResponse({ error: "Comment not found" }, 404, corsHeaders);
           }
+          broadcast({ type: "comment.deleted", timestamp: new Date().toISOString(), id });
           await runHooks(options.hooks, (h) => h.onCommentDeleted?.(id));
           return new Response(null, { status: 204, headers: corsHeaders });
         }
 
         if (isReplies && request.method === "POST") {
-          const raw = await parseJsonBody(request);
+          const raw = await parseJsonBody(request, maxBodyBytes);
           const input = validateCreateReplyInput(raw);
           const author = await resolveAuthor(request, input.author, Boolean(options.requireAuth));
           const reply: CommentReply = {
@@ -280,6 +487,12 @@ export function createSiteNoteHandler(
           if (!updated) {
             return jsonResponse({ error: "Comment not found" }, 404, corsHeaders);
           }
+          broadcast({
+            type: "comment.replied",
+            timestamp: reply.createdAt,
+            comment: updated,
+            reply,
+          });
           await runHooks(options.hooks, (h) => h.onReplyAdded?.(updated, reply));
           return jsonResponse({ reply, comment: updated }, 201, corsHeaders);
         }
@@ -287,7 +500,16 @@ export function createSiteNoteHandler(
 
       return jsonResponse({ error: "Not found" }, 404, corsHeaders);
     } catch (error) {
-      if (error instanceof SiteNoteValidationError || error instanceof SiteNoteAuthError) {
+      if (error instanceof SiteNoteRateLimitError) {
+        return jsonResponse({ error: error.message }, error.statusCode, corsHeaders, {
+          "retry-after": String(error.retryAfterSeconds),
+        });
+      }
+      if (
+        error instanceof SiteNoteValidationError ||
+        error instanceof SiteNoteAuthError ||
+        error instanceof SiteNotePayloadTooLargeError
+      ) {
         return jsonResponse({ error: error.message }, error.statusCode, corsHeaders);
       }
       console.error("[sitenote] Unhandled server error:", error);

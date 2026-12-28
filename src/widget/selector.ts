@@ -126,10 +126,89 @@ function extractOpeningTagSnippet(el: Element): string {
   return html.length > 240 ? `${html.slice(0, 239)}…` : html;
 }
 
+interface ReactFiberLike {
+  type?: unknown;
+  return?: ReactFiberLike | null;
+  _debugSource?: { fileName?: string; lineNumber?: number };
+  _debugOwner?: ReactFiberLike | null;
+}
+
+function extractReactSourceHint(el: Element): SourceHint | undefined {
+  const record = el as unknown as Record<string, unknown>;
+  const fiberKey = Object.keys(record).find(
+    (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
+  );
+  if (!fiberKey) return undefined;
+
+  let fiber = record[fiberKey] as ReactFiberLike | null | undefined;
+  let component: string | undefined;
+  let file: string | undefined;
+  let line: number | undefined;
+
+  for (let steps = 0; fiber && steps < 20; steps += 1) {
+    if (!file && fiber._debugSource?.fileName) {
+      file = fiber._debugSource.fileName;
+      line = fiber._debugSource.lineNumber;
+    }
+    if (!component && fiber.type && typeof fiber.type !== "string") {
+      const t = fiber.type as {
+        displayName?: string;
+        name?: string;
+        render?: { displayName?: string; name?: string };
+        type?: { displayName?: string; name?: string };
+      };
+      const candidate =
+        t.displayName || t.name || t.render?.displayName || t.render?.name || t.type?.displayName || t.type?.name;
+      if (candidate && !candidate.startsWith("_") && candidate !== "Anonymous") {
+        component = candidate;
+      }
+    }
+    if (component && file) break;
+    fiber = fiber.return;
+  }
+
+  if (!component && !file) return undefined;
+  return {
+    framework: "react",
+    ...(component ? { component } : {}),
+    ...(file ? { file } : {}),
+    ...(typeof line === "number" ? { line } : {}),
+  };
+}
+
+function extractVueSourceHint(el: Element): SourceHint | undefined {
+  const record = el as unknown as Record<string, unknown>;
+  const instance = record.__vueParentComponent as
+    | { type?: { name?: string; __name?: string; __file?: string } }
+    | undefined;
+  if (!instance?.type) return undefined;
+  const component = instance.type.name || instance.type.__name;
+  const file = instance.type.__file;
+  if (!component && !file) return undefined;
+  return {
+    framework: "vue",
+    ...(component ? { component } : {}),
+    ...(file ? { file } : {}),
+  };
+}
+
+function extractSvelteSourceHint(el: Element): SourceHint | undefined {
+  const record = el as unknown as Record<string, unknown>;
+  const meta = record.__svelte_meta as
+    | { loc?: { file?: string; line?: number } }
+    | undefined;
+  if (!meta?.loc?.file) return undefined;
+  return {
+    framework: "svelte",
+    file: meta.loc.file,
+    ...(typeof meta.loc.line === "number" ? { line: meta.loc.line } : {}),
+  };
+}
+
 function extractSourceHint(el: Element): SourceHint | undefined {
+  // 1. Explicit data-* attributes on element or nearby ancestor
   let current: Element | null = el;
-  let hops = 0;
-  while (current && hops < 5) {
+  for (let hops = 0; current && hops < 5; hops += 1) {
     const component =
       current.getAttribute("data-component") ?? current.getAttribute("data-sitenote-component");
     const file = current.getAttribute("data-source-file") ?? current.getAttribute("data-file");
@@ -137,15 +216,21 @@ function extractSourceHint(el: Element): SourceHint | undefined {
     const line = lineRaw ? Number(lineRaw) : undefined;
     if (component || file) {
       return {
+        framework: "attribute",
         ...(component ? { component } : {}),
         ...(file ? { file } : {}),
         ...(line && Number.isFinite(line) ? { line } : {}),
       };
     }
     current = current.parentElement;
-    hops += 1;
   }
-  return undefined;
+
+  // 2. Framework dev-mode runtime metadata (React, Vue 3, Svelte)
+  return (
+    extractReactSourceHint(el) ??
+    extractVueSourceHint(el) ??
+    extractSvelteSourceHint(el)
+  );
 }
 
 export function buildElementTarget(

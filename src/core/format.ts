@@ -42,8 +42,12 @@ export function formatCommentForAgent(comment: Comment): string {
       lines.push(`- **HTML snippet**: \`${comment.target.outerHtmlSnippet}\``);
     }
     if (comment.target.sourceHint) {
-      const { component, file, line } = comment.target.sourceHint;
-      const parts = [component, file ? (line ? `${file}:${line}` : file) : undefined].filter(Boolean);
+      const { component, file, line, framework } = comment.target.sourceHint;
+      const parts = [
+        component,
+        file ? (line ? `${file}:${line}` : file) : undefined,
+        framework ? `(${framework})` : undefined,
+      ].filter(Boolean);
       if (parts.length) {
         lines.push(`- **Source hint**: ${parts.join(" @ ")}`);
       }
@@ -52,8 +56,29 @@ export function formatCommentForAgent(comment: Comment): string {
     lines.push(`- **Target**: Whole page`);
   }
 
+  if (comment.attachments && comment.attachments.length > 0) {
+    const summary = comment.attachments
+      .map((a, i) => {
+        const dims = a.width && a.height ? ` ${a.width}x${a.height}` : "";
+        return `#${i + 1} ${a.name || a.mimeType}${dims}`;
+      })
+      .join(", ");
+    lines.push(
+      `- **Attachments**: ${comment.attachments.length} image(s) (${summary}) — export with \`sitenote show ${comment.id.slice(0, 8)} --save-attachments ./dir\``,
+    );
+  }
+
   lines.push("");
   lines.push(`> ${comment.body.replace(/\n/g, "\n> ")}`);
+
+  if (comment.environment?.recentErrors && comment.environment.recentErrors.length > 0) {
+    lines.push("");
+    lines.push("**Recent Browser Errors:**");
+    for (const err of comment.environment.recentErrors) {
+      const src = err.source ? ` (${err.source})` : "";
+      lines.push(`- \`[${err.kind}]\` ${err.message}${src}`);
+    }
+  }
 
   if (comment.replies.length > 0) {
     lines.push("");

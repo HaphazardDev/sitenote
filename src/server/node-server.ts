@@ -15,7 +15,7 @@ async function readNodeRequestBody(req: IncomingMessage): Promise<Uint8Array | u
 
 /**
  * Adapts a Web Fetch API handler (like `createSiteNoteHandler`) to Node's native `http` server,
- * Express, or Connect middleware.
+ * Express, or Connect middleware — including full streaming support for Server-Sent Events.
  */
 export function toNodeHandler(
   fetchHandler: (request: Request) => Promise<Response>,
@@ -35,10 +35,18 @@ export function toNodeHandler(
       }
     }
 
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
     const body = await readNodeRequestBody(req);
     const request = new Request(url.toString(), {
       method: req.method ?? "GET",
       headers,
+      signal: abortController.signal,
       ...(body ? { body } : {}),
     });
 
@@ -50,6 +58,27 @@ export function toNodeHandler(
 
     if (!response.body) {
       res.end();
+      return;
+    }
+
+    const isEventStream = response.headers.get("content-type")?.includes("text/event-stream");
+    if (isEventStream) {
+      res.flushHeaders?.();
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            res.write(Buffer.from(value));
+          }
+        }
+      } catch {
+        // Client disconnected
+      } finally {
+        reader.releaseLock();
+        if (!res.writableEnded) res.end();
+      }
       return;
     }
 
@@ -103,6 +132,7 @@ export async function startSiteNoteServer(
     url,
     port: actualPort,
     async close() {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
