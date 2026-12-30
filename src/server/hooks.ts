@@ -14,8 +14,9 @@ export function createWebhookHook(options: WebhookHookOptions): CommentHook {
   const send = async (event: string, payload: unknown) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5000);
+    timer.unref?.();
     try {
-      await fetch(options.url, {
+      const res = await fetch(options.url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -24,6 +25,11 @@ export function createWebhookHook(options: WebhookHookOptions): CommentHook {
         body: JSON.stringify({ event, timestamp: new Date().toISOString(), payload }),
         signal: controller.signal,
       });
+      if (!res.ok) {
+        console.warn(
+          `[sitenote:webhook] Delivery of ${event} to ${options.url} returned HTTP ${res.status}`,
+        );
+      }
     } catch (err) {
       console.warn(`[sitenote:webhook] Failed to deliver ${event} to ${options.url}:`, err);
     } finally {
@@ -37,7 +43,8 @@ export function createWebhookHook(options: WebhookHookOptions): CommentHook {
     onCommentUpdated: (comment: Comment) => send("comment.updated", { comment }),
     onReplyAdded: (comment: Comment, reply: CommentReply) =>
       send("comment.replied", { comment, reply }),
-    onCommentDeleted: (id: string) => send("comment.deleted", { id }),
+    onCommentDeleted: (id: string, pagePath?: string) =>
+      send("comment.deleted", { id, ...(pagePath ? { pagePath } : {}) }),
   };
 }
 

@@ -1,7 +1,9 @@
-import type { ElementTarget, SourceHint } from "../core/index.js";
+import { stripSensitiveUrlParams, type ElementTarget, type SourceHint } from "../core/index.js";
 
 const TEST_ID_ATTRS = ["data-testid", "data-test", "data-cy", "data-qa"];
 const DYNAMIC_ID_RE = /^(?:[0-9a-f]{8,}|:r[0-9a-z]+:|ember\d+|react-select-\d+|mui-\d+)$/i;
+const SENSITIVE_ATTR_RE =
+  /^(?:value|srcdoc|on[a-z]+|data-.*(?:token|secret|key|auth|pass|email|phone|ssn|user|session).*)$/i;
 
 function cssEscape(value: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -122,6 +124,15 @@ function buildSemanticSelector(el: Element): string {
 
 function extractOpeningTagSnippet(el: Element): string {
   const clone = el.cloneNode(false) as Element;
+  for (const attr of Array.from(clone.attributes)) {
+    if (SENSITIVE_ATTR_RE.test(attr.name)) {
+      clone.removeAttribute(attr.name);
+      continue;
+    }
+    if ((attr.name === "href" || attr.name === "src" || attr.name === "action") && attr.value) {
+      clone.setAttribute(attr.name, stripSensitiveUrlParams(attr.value));
+    }
+  }
   const html = clone.outerHTML;
   return html.length > 240 ? `${html.slice(0, 239)}…` : html;
 }
@@ -158,7 +169,12 @@ function extractReactSourceHint(el: Element): SourceHint | undefined {
         type?: { displayName?: string; name?: string };
       };
       const candidate =
-        t.displayName || t.name || t.render?.displayName || t.render?.name || t.type?.displayName || t.type?.name;
+        t.displayName ||
+        t.name ||
+        t.render?.displayName ||
+        t.render?.name ||
+        t.type?.displayName ||
+        t.type?.name;
       if (candidate && !candidate.startsWith("_") && candidate !== "Anonymous") {
         component = candidate;
       }
@@ -206,7 +222,6 @@ function extractSvelteSourceHint(el: Element): SourceHint | undefined {
 }
 
 function extractSourceHint(el: Element): SourceHint | undefined {
-  // 1. Explicit data-* attributes on element or nearby ancestor
   let current: Element | null = el;
   for (let hops = 0; current && hops < 5; hops += 1) {
     const component =
@@ -225,12 +240,22 @@ function extractSourceHint(el: Element): SourceHint | undefined {
     current = current.parentElement;
   }
 
-  // 2. Framework dev-mode runtime metadata (React, Vue 3, Svelte)
   return (
     extractReactSourceHint(el) ??
     extractVueSourceHint(el) ??
     extractSvelteSourceHint(el)
   );
+}
+
+function getSafeTextSnippet(el: Element): string | undefined {
+  // Never scrape input/textarea/password values into textSnippet
+  const tag = el.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") {
+    return el.getAttribute("placeholder") || undefined;
+  }
+  const textRaw = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (!textRaw) return undefined;
+  return textRaw.length > 140 ? `${textRaw.slice(0, 139)}…` : textRaw;
 }
 
 export function buildElementTarget(
@@ -242,9 +267,7 @@ export function buildElementTarget(
   const nthPath = buildNthChildPath(el);
   const fallbackSelectors = nthPath !== primary ? [nthPath] : [];
 
-  const textRaw = (el.textContent ?? "").replace(/\s+/g, " ").trim();
-  const textSnippet = textRaw ? (textRaw.length > 140 ? `${textRaw.slice(0, 139)}…` : textRaw) : undefined;
-
+  const textSnippet = getSafeTextSnippet(el);
   const dataTestId =
     el.getAttribute("data-testid") ??
     el.getAttribute("data-test") ??
@@ -285,13 +308,32 @@ export function buildElementTarget(
   };
 }
 
+function isConfidentMatch(el: Element, target: ElementTarget): boolean {
+  if (el.tagName.toLowerCase() === "sitenote-widget") return false;
+  if (el.tagName.toLowerCase() !== target.tagName.toLowerCase()) return false;
+  if (target.dataTestId) {
+    const actual =
+      el.getAttribute("data-testid") ??
+      el.getAttribute("data-test") ??
+      el.getAttribute("data-cy") ??
+      el.getAttribute("data-qa");
+    if (actual !== target.dataTestId) return false;
+  }
+  if (target.ariaLabel) {
+    if (el.getAttribute("aria-label") !== target.ariaLabel) return false;
+  }
+  return true;
+}
+
 export function findElementForTarget(target: ElementTarget): Element | null {
   const candidates = [target.selector, ...(target.fallbackSelectors ?? [])];
   for (const selector of candidates) {
     try {
-      const found = document.querySelector(selector);
-      if (found && found.tagName.toLowerCase() !== "sitenote-widget") {
-        return found;
+      const matches = Array.from(document.querySelectorAll(selector)).filter((el) =>
+        isConfidentMatch(el, target),
+      );
+      if (matches.length === 1) {
+        return matches[0];
       }
     } catch {
       // Ignore invalid selector and try fallback

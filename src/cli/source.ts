@@ -18,6 +18,8 @@ export interface SourceOptions {
   json?: string;
   token?: string;
   cwd?: string;
+  /** If true, returns null when no existing local store is found instead of creating one. */
+  requireExisting?: boolean;
 }
 
 export interface CommentSource {
@@ -33,6 +35,8 @@ export interface CommentSource {
   ): Promise<void>;
   close?(): Promise<void> | void;
 }
+
+const MAX_SSE_BUFFER_CHARS = 1_000_000;
 
 function discoverLocalDataFile(startDir: string): { kind: "sqlite" | "json"; path: string } | null {
   let current = resolve(startDir);
@@ -71,12 +75,15 @@ class LocalStoreSource implements CommentSource {
   async getByIdOrPrefix(idOrPrefix: string): Promise<Comment | null> {
     const exact = await this.store.get(idOrPrefix);
     if (exact) return exact;
-    const all = await this.store.list({ status: "all" });
-    const matches = all.filter((c) => c.id.startsWith(idOrPrefix));
+
+    const matches = this.store.findByPrefix
+      ? await this.store.findByPrefix(idOrPrefix, 2)
+      : (await this.store.list({ status: "all" })).filter((c) => c.id.startsWith(idOrPrefix));
+
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
       throw new Error(
-        `Ambiguous comment ID prefix "${idOrPrefix}" (${matches.length} matches). Provide more characters.`,
+        `Ambiguous comment ID prefix "${idOrPrefix}" (multiple matches). Provide more characters.`,
       );
     }
     return null;
@@ -147,6 +154,7 @@ class HttpEndpointSource implements CommentSource {
     if (filter.pageUrl) qs.set("pageUrl", filter.pageUrl);
     if (filter.status) qs.set("status", filter.status);
     if (filter.since) qs.set("since", filter.since);
+    if (filter.before) qs.set("before", filter.before);
     if (filter.limit) qs.set("limit", String(filter.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await this.request<{ comments: Comment[] }>(`/comments${suffix}`);
@@ -154,10 +162,27 @@ class HttpEndpointSource implements CommentSource {
   }
 
   async getByIdOrPrefix(idOrPrefix: string): Promise<Comment | null> {
-    const all = await this.list({ status: "all" });
-    const exact = all.find((c) => c.id === idOrPrefix);
-    if (exact) return exact;
-    const matches = all.filter((c) => c.id.startsWith(idOrPrefix));
+    // Try direct exact lookup first to avoid downloading the entire comment list
+    try {
+      const res = await fetch(`${this.baseUrl}/comments/${encodeURIComponent(idOrPrefix)}`, {
+        headers: this.headers(),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { comment?: Comment };
+        if (data.comment) return data.comment;
+      } else if (res.status !== 404) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error ?? `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (err instanceof Error && !err.message.includes("404")) {
+        throw err;
+      }
+    }
+
+    // Fallback to bounded prefix search for short ID prefixes
+    const list = await this.list({ status: "all", limit: 500 });
+    const matches = list.filter((c) => c.id.startsWith(idOrPrefix));
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
       throw new Error(`Ambiguous comment ID prefix "${idOrPrefix}" (${matches.length} matches).`);
@@ -166,22 +191,25 @@ class HttpEndpointSource implements CommentSource {
   }
 
   async reply(id: string, body: string, authorName?: string): Promise<Comment | null> {
-    const res = await this.request<{ comment: Comment }>(
+    const res = await this.request<{ comment?: Comment }>(
       `/comments/${encodeURIComponent(id)}/replies`,
       {
         method: "POST",
         body: JSON.stringify({ body: body.trim(), author: makeAgentAuthor(authorName) }),
       },
     );
-    return res.comment;
+    return res.comment ?? null;
   }
 
   async updateStatus(id: string, status: "open" | "resolved"): Promise<Comment | null> {
-    const res = await this.request<{ comment: Comment }>(`/comments/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    });
-    return res.comment;
+    const res = await this.request<{ comment?: Comment }>(
+      `/comments/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      },
+    );
+    return res.comment ?? null;
   }
 
   async subscribe(
@@ -212,7 +240,11 @@ class HttpEndpointSource implements CommentSource {
       while (!signal.aborted) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        // Support both LF and CRLF framing per SSE specification
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+          throw new Error("SSE stream buffer exceeded maximum limit");
+        }
 
         let splitIdx = buffer.indexOf("\n\n");
         while (splitIdx !== -1) {
@@ -239,20 +271,38 @@ class HttpEndpointSource implements CommentSource {
 }
 
 export function openCommentSource(options: SourceOptions): CommentSource {
-  const endpoint = options.endpoint ?? process.env.SITENOTE_ENDPOINT;
-  if (endpoint) {
-    return new HttpEndpointSource(endpoint, options.token ?? process.env.SITENOTE_TOKEN);
+  const cwd = options.cwd ?? process.cwd();
+  const explicitCount =
+    (options.endpoint ? 1 : 0) + (options.db ? 1 : 0) + (options.json ? 1 : 0);
+  if (explicitCount > 1) {
+    throw new Error("Conflicting source flags: specify at most one of --endpoint, --db, or --json.");
+  }
+
+  // Explicit source flags always take precedence over environment variables
+  if (options.endpoint) {
+    return new HttpEndpointSource(options.endpoint, options.token ?? process.env.SITENOTE_TOKEN);
   }
   if (options.db) {
-    const path = resolve(options.db);
+    const path = resolve(cwd, options.db);
+    if (options.requireExisting && !existsSync(path)) {
+      throw new Error(`SQLite database not found: ${path}`);
+    }
     return new LocalStoreSource(new SqliteStore({ filePath: path }), path);
   }
   if (options.json) {
-    const path = resolve(options.json);
+    const path = resolve(cwd, options.json);
+    if (options.requireExisting && !existsSync(path)) {
+      throw new Error(`JSON store file not found: ${path}`);
+    }
     return new LocalStoreSource(new JsonFileStore({ filePath: path }), path);
   }
 
-  const discovered = discoverLocalDataFile(options.cwd ?? process.cwd());
+  const envEndpoint = process.env.SITENOTE_ENDPOINT;
+  if (envEndpoint) {
+    return new HttpEndpointSource(envEndpoint, options.token ?? process.env.SITENOTE_TOKEN);
+  }
+
+  const discovered = discoverLocalDataFile(cwd);
   if (discovered) {
     const store =
       discovered.kind === "sqlite"
@@ -261,6 +311,12 @@ export function openCommentSource(options: SourceOptions): CommentSource {
     return new LocalStoreSource(store, discovered.path);
   }
 
-  const fallback = resolve(options.cwd ?? process.cwd(), ".sitenote", "comments.db");
+  if (options.requireExisting) {
+    throw new Error(
+      `No SiteNote store found in ${cwd} (.sitenote/comments.db or .sitenote/comments.json). Run "sitenote serve" or pass --endpoint / --db / --json.`,
+    );
+  }
+
+  const fallback = resolve(cwd, ".sitenote", "comments.db");
   return new LocalStoreSource(new SqliteStore({ filePath: fallback }), fallback);
 }

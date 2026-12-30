@@ -13,6 +13,10 @@ export interface SqliteStoreOptions {
   filePath: string;
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 export class SqliteStore implements CommentStore {
   readonly name = "sqlite";
   private readonly db: DatabaseSync;
@@ -44,6 +48,28 @@ export class SqliteStore implements CommentStore {
     `);
   }
 
+  private withImmediateTransaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback error if transaction already ended
+      }
+      throw error;
+    }
+  }
+
+  private getSync(id: string): Comment | null {
+    const stmt = this.db.prepare("SELECT data FROM comments WHERE id = ?");
+    const row = stmt.get(id) as { data: string } | undefined;
+    return row ? (JSON.parse(row.data) as Comment) : null;
+  }
+
   async list(filter: ListCommentsFilter = {}): Promise<Comment[]> {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -64,6 +90,10 @@ export class SqliteStore implements CommentStore {
       clauses.push("created_at > ?");
       params.push(filter.since);
     }
+    if (filter.before) {
+      clauses.push("created_at < ?");
+      params.push(filter.before);
+    }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limitSql =
@@ -73,93 +103,108 @@ export class SqliteStore implements CommentStore {
     }
 
     const stmt = this.db.prepare(
-      `SELECT data FROM comments ${where} ORDER BY created_at DESC ${limitSql}`,
+      `SELECT data FROM comments ${where} ORDER BY created_at DESC, id DESC ${limitSql}`,
     );
     const rows = stmt.all(...params) as Array<{ data: string }>;
     return rows.map((row) => JSON.parse(row.data) as Comment);
   }
 
   async get(id: string): Promise<Comment | null> {
-    const stmt = this.db.prepare("SELECT data FROM comments WHERE id = ?");
-    const row = stmt.get(id) as { data: string } | undefined;
-    return row ? (JSON.parse(row.data) as Comment) : null;
+    return this.getSync(id);
+  }
+
+  async findByPrefix(prefix: string, limit = 5): Promise<Comment[]> {
+    const pattern = `${escapeLikePattern(prefix)}%`;
+    const stmt = this.db.prepare(
+      `SELECT data FROM comments WHERE id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?`,
+    );
+    const rows = stmt.all(pattern, limit) as Array<{ data: string }>;
+    return rows.map((row) => JSON.parse(row.data) as Comment);
   }
 
   async create(comment: Comment): Promise<Comment> {
-    const stmt = this.db.prepare(`
-      INSERT INTO comments (id, page_url, page_path, status, created_at, updated_at, data)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
-      comment.id,
-      comment.pageUrl,
-      comment.pagePath,
-      comment.status,
-      comment.createdAt,
-      comment.updatedAt,
-      JSON.stringify(comment),
-    );
-    return comment;
+    return this.withImmediateTransaction(() => {
+      const stmt = this.db.prepare(`
+        INSERT INTO comments (id, page_url, page_path, status, created_at, updated_at, data)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      stmt.run(
+        comment.id,
+        comment.pageUrl,
+        comment.pagePath,
+        comment.status,
+        comment.createdAt,
+        comment.updatedAt,
+        JSON.stringify(comment),
+      );
+      return comment;
+    });
   }
 
   async update(id: string, patch: UpdateCommentInput): Promise<Comment | null> {
-    const existing = await this.get(id);
-    if (!existing) return null;
+    return this.withImmediateTransaction(() => {
+      const existing = this.getSync(id);
+      if (!existing) return null;
 
-    const now = new Date().toISOString();
-    const next: Comment = {
-      ...existing,
-      ...(patch.body !== undefined ? { body: patch.body } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-      ...(patch.metadata !== undefined
-        ? { metadata: { ...(existing.metadata ?? {}), ...patch.metadata } }
-        : {}),
-      updatedAt: now,
-    };
+      const now = new Date().toISOString();
+      const next: Comment = {
+        ...existing,
+        ...(patch.body !== undefined ? { body: patch.body } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.metadata !== undefined
+          ? { metadata: { ...(existing.metadata ?? {}), ...patch.metadata } }
+          : {}),
+        updatedAt: now,
+      };
 
-    if (patch.status === "resolved") {
-      next.resolvedAt = now;
-      if (patch.resolvedBy) {
-        next.resolvedBy = patch.resolvedBy;
+      if (patch.status === "resolved") {
+        next.resolvedAt = now;
+        if (patch.resolvedBy) {
+          next.resolvedBy = patch.resolvedBy;
+        }
+      } else if (patch.status === "open") {
+        delete next.resolvedAt;
+        delete next.resolvedBy;
       }
-    } else if (patch.status === "open") {
-      delete next.resolvedAt;
-      delete next.resolvedBy;
-    }
 
-    const stmt = this.db.prepare(`
-      UPDATE comments
-      SET status = ?, updated_at = ?, data = ?
-      WHERE id = ?
-    `);
-    stmt.run(next.status, next.updatedAt, JSON.stringify(next), id);
-    return next;
+      const stmt = this.db.prepare(`
+        UPDATE comments
+        SET status = ?, updated_at = ?, data = ?
+        WHERE id = ?
+      `);
+      const res = stmt.run(next.status, next.updatedAt, JSON.stringify(next), id);
+      return Number(res.changes) > 0 ? next : null;
+    });
   }
 
   async addReply(id: string, reply: CommentReply): Promise<Comment | null> {
-    const existing = await this.get(id);
-    if (!existing) return null;
+    return this.withImmediateTransaction(() => {
+      const existing = this.getSync(id);
+      if (!existing) return null;
 
-    const now = new Date().toISOString();
-    const next: Comment = {
-      ...existing,
-      replies: [...existing.replies, reply],
-      updatedAt: now,
-    };
+      const now = new Date().toISOString();
+      const next: Comment = {
+        ...existing,
+        replies: [...existing.replies, reply],
+        updatedAt: now,
+      };
 
-    const stmt = this.db.prepare(`
-      UPDATE comments
-      SET updated_at = ?, data = ?
-      WHERE id = ?
-    `);
-    stmt.run(next.updatedAt, JSON.stringify(next), id);
-    return next;
+      const stmt = this.db.prepare(`
+        UPDATE comments
+        SET updated_at = ?, data = ?
+        WHERE id = ?
+      `);
+      const res = stmt.run(next.updatedAt, JSON.stringify(next), id);
+      return Number(res.changes) > 0 ? next : null;
+    });
   }
 
   async delete(id: string): Promise<boolean> {
-    const stmt = this.db.prepare("DELETE FROM comments WHERE id = ?");
-    const result = stmt.run(id);
-    return Number(result.changes) > 0;
+    return this.withImmediateTransaction(() => {
+      const stmt = this.db.prepare("DELETE FROM comments WHERE id = ?");
+      const result = stmt.run(id);
+      return Number(result.changes) > 0;
+    });
   }
 
   close(): void {

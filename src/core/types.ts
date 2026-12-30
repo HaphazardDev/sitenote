@@ -4,6 +4,13 @@ export type AuthorKind = "authenticated" | "guest" | "anonymous";
 
 export type DeviceType = "desktop" | "tablet" | "mobile";
 
+export const ATTACHMENT_LIMITS = {
+  maxCount: 2,
+  maxSingleDataUrlBytes: 240_000,
+  maxTotalDataUrlBytes: 440_000,
+  maxDimension: 4096,
+} as const;
+
 export interface CommentAuthor {
   kind: AuthorKind;
   id?: string;
@@ -151,13 +158,15 @@ export interface ListCommentsFilter {
   status?: CommentStatus | "all";
   limit?: number;
   since?: string;
+  /** Cursor pagination: return comments created strictly before this ISO timestamp */
+  before?: string;
 }
 
 export type SiteNoteEvent =
   | { type: "comment.created"; timestamp: string; comment: Comment }
   | { type: "comment.updated"; timestamp: string; comment: Comment }
   | { type: "comment.replied"; timestamp: string; comment: Comment; reply: CommentReply }
-  | { type: "comment.deleted"; timestamp: string; id: string };
+  | { type: "comment.deleted"; timestamp: string; id: string; pagePath?: string };
 
 /**
  * Storage contract implemented by SqliteStore, JsonFileStore, or custom host-app databases.
@@ -166,6 +175,7 @@ export interface CommentStore {
   readonly name: string;
   list(filter?: ListCommentsFilter): Promise<Comment[]>;
   get(id: string): Promise<Comment | null>;
+  findByPrefix?(prefix: string, limit?: number): Promise<Comment[]>;
   create(comment: Comment): Promise<Comment>;
   update(id: string, patch: UpdateCommentInput): Promise<Comment | null>;
   addReply(id: string, reply: CommentReply): Promise<Comment | null>;
@@ -188,6 +198,27 @@ export interface AuthResult {
  */
 export type AuthResolver = (request: Request) => Promise<AuthResult> | AuthResult;
 
+export type AuthorizationAction =
+  | "read"
+  | "create"
+  | "reply"
+  | "resolve"
+  | "edit"
+  | "delete";
+
+export interface AuthorizationContext {
+  action: AuthorizationAction;
+  authenticated: boolean;
+  author?: CommentAuthor;
+  comment?: Comment;
+  request: Request;
+}
+
+/**
+ * Pluggable authorization policy controlling who may read, create, reply, resolve, edit, or delete comments.
+ */
+export type Authorizer = (ctx: AuthorizationContext) => Promise<boolean> | boolean;
+
 /**
  * Extensible lifecycle hooks for pushing comments to AI agents, webhooks, MCP bridges, Slack, etc.
  */
@@ -196,7 +227,7 @@ export interface CommentHook {
   onCommentCreated?(comment: Comment): Promise<void> | void;
   onCommentUpdated?(comment: Comment): Promise<void> | void;
   onReplyAdded?(comment: Comment, reply: CommentReply): Promise<void> | void;
-  onCommentDeleted?(id: string): Promise<void> | void;
+  onCommentDeleted?(id: string, pagePath?: string): Promise<void> | void;
 }
 
 export class SiteNoteValidationError extends Error {
@@ -216,11 +247,27 @@ export class SiteNoteAuthError extends Error {
   }
 }
 
+export class SiteNoteForbiddenError extends Error {
+  readonly statusCode = 403;
+  constructor(message = "Forbidden") {
+    super(message);
+    this.name = "SiteNoteForbiddenError";
+  }
+}
+
 export class SiteNotePayloadTooLargeError extends Error {
   readonly statusCode = 413;
   constructor(message = "Request payload too large") {
     super(message);
     this.name = "SiteNotePayloadTooLargeError";
+  }
+}
+
+export class SiteNoteUnsupportedMediaTypeError extends Error {
+  readonly statusCode = 415;
+  constructor(message = "Content-Type must be application/json") {
+    super(message);
+    this.name = "SiteNoteUnsupportedMediaTypeError";
   }
 }
 
@@ -231,5 +278,13 @@ export class SiteNoteRateLimitError extends Error {
     super(message);
     this.name = "SiteNoteRateLimitError";
     this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export class SiteNoteServiceUnavailableError extends Error {
+  readonly statusCode = 503;
+  constructor(message = "Service temporarily unavailable") {
+    super(message);
+    this.name = "SiteNoteServiceUnavailableError";
   }
 }

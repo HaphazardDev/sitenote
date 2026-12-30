@@ -1,4 +1,5 @@
 import {
+  ATTACHMENT_LIMITS,
   type CommentAttachment,
   type CommentAuthor,
   type CommentStatus,
@@ -6,6 +7,7 @@ import {
   type CreateCommentInput,
   type CreateReplyInput,
   type DiagnosticError,
+  type ListCommentsFilter,
   type SourceHint,
   type UpdateCommentInput,
   SiteNoteValidationError,
@@ -14,8 +16,6 @@ import {
 const MAX_BODY_LENGTH = 10_000;
 const MAX_SNIPPET_LENGTH = 500;
 const MAX_SELECTOR_LENGTH = 1_000;
-const MAX_ATTACHMENTS = 2;
-const MAX_ATTACHMENT_DATA_URL_LENGTH = 360_000;
 const ALLOWED_IMAGE_MIMES = new Set([
   "image/png",
   "image/jpeg",
@@ -29,6 +29,25 @@ const ALLOWED_DIAGNOSTIC_KINDS = new Set([
   "fetch",
 ]);
 const ALLOWED_FRAMEWORKS = new Set(["react", "vue", "svelte", "attribute"]);
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const SENSITIVE_PARAM_RE =
+  /^(?:sitenote|token|access_token|id_token|refresh_token|auth|authorization|key|api_key|apikey|secret|password|passwd|pwd|code|session|session_id|sid|sig|signature|jwt|state|nonce)$/i;
+
+export function stripSensitiveUrlParams(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_PARAM_RE.test(key)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
 
 export function normalizePagePath(pageUrl: string, explicitPath?: string): string {
   if (explicitPath && explicitPath.trim().length > 0) {
@@ -70,16 +89,82 @@ export function normalizeGuestAuthor(raw?: Partial<CommentAuthor>): CommentAutho
   return { kind: "anonymous" };
 }
 
+function decodeBase64Prefix(base64: string, maxChars = 24): Uint8Array | null {
+  if (base64.length === 0 || base64.length % 4 !== 0 || !BASE64_RE.test(base64)) {
+    return null;
+  }
+  const sample = base64.slice(0, Math.min(base64.length, maxChars));
+  try {
+    if (typeof atob === "function") {
+      const bin = atob(sample);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function matchesImageMagicBytes(mimeType: string, bytes: Uint8Array): boolean {
+  if (mimeType === "image/png") {
+    return (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mimeType === "image/jpeg") {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mimeType === "image/gif") {
+    return (
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    );
+  }
+  if (mimeType === "image/webp") {
+    return (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+  return false;
+}
+
 function validateAttachments(raw: unknown): CommentAttachment[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
     throw new SiteNoteValidationError("attachments must be an array");
   }
-  if (raw.length > MAX_ATTACHMENTS) {
-    throw new SiteNoteValidationError(`At most ${MAX_ATTACHMENTS} attachments are allowed per comment`);
+  if (raw.length > ATTACHMENT_LIMITS.maxCount) {
+    throw new SiteNoteValidationError(
+      `At most ${ATTACHMENT_LIMITS.maxCount} attachments are allowed per comment`,
+    );
   }
 
   const out: CommentAttachment[] = [];
+  let totalDataUrlBytes = 0;
+
   for (const item of raw) {
     if (!item || typeof item !== "object") {
       throw new SiteNoteValidationError("Invalid attachment object");
@@ -91,14 +176,41 @@ function validateAttachments(raw: unknown): CommentAttachment[] | undefined {
     if (typeof a.mimeType !== "string" || !ALLOWED_IMAGE_MIMES.has(a.mimeType)) {
       throw new SiteNoteValidationError("Unsupported image attachment mimeType");
     }
-    if (
-      typeof a.dataUrl !== "string" ||
-      !a.dataUrl.startsWith(`data:${a.mimeType};base64,`)
-    ) {
+    const prefix = `data:${a.mimeType};base64,`;
+    if (typeof a.dataUrl !== "string" || !a.dataUrl.startsWith(prefix)) {
       throw new SiteNoteValidationError("Attachment dataUrl must match its base64 image mimeType");
     }
-    if (a.dataUrl.length > MAX_ATTACHMENT_DATA_URL_LENGTH) {
-      throw new SiteNoteValidationError("Image attachment exceeds maximum allowed size");
+    if (a.dataUrl.length > ATTACHMENT_LIMITS.maxSingleDataUrlBytes) {
+      throw new SiteNoteValidationError("Image attachment exceeds maximum single-attachment size");
+    }
+    totalDataUrlBytes += a.dataUrl.length;
+    if (totalDataUrlBytes > ATTACHMENT_LIMITS.maxTotalDataUrlBytes) {
+      throw new SiteNoteValidationError("Combined image attachments exceed total size budget");
+    }
+
+    const base64Body = a.dataUrl.slice(prefix.length);
+    const headerBytes = decodeBase64Prefix(base64Body);
+    if (!headerBytes || !matchesImageMagicBytes(a.mimeType, headerBytes)) {
+      throw new SiteNoteValidationError(
+        `Attachment payload is not valid ${a.mimeType} base64 image data`,
+      );
+    }
+
+    const width =
+      typeof a.width === "number" && Number.isFinite(a.width) && a.width > 0
+        ? Math.round(a.width)
+        : undefined;
+    const height =
+      typeof a.height === "number" && Number.isFinite(a.height) && a.height > 0
+        ? Math.round(a.height)
+        : undefined;
+    if (
+      (width && width > ATTACHMENT_LIMITS.maxDimension) ||
+      (height && height > ATTACHMENT_LIMITS.maxDimension)
+    ) {
+      throw new SiteNoteValidationError(
+        `Image dimensions exceed maximum of ${ATTACHMENT_LIMITS.maxDimension}px`,
+      );
     }
 
     out.push({
@@ -107,8 +219,8 @@ function validateAttachments(raw: unknown): CommentAttachment[] | undefined {
       mimeType: a.mimeType as CommentAttachment["mimeType"],
       dataUrl: a.dataUrl,
       ...(typeof a.name === "string" ? { name: truncate(a.name, 120) } : {}),
-      ...(typeof a.width === "number" && a.width > 0 ? { width: Math.round(a.width) } : {}),
-      ...(typeof a.height === "number" && a.height > 0 ? { height: Math.round(a.height) } : {}),
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
     });
   }
   return out.length > 0 ? out : undefined;
@@ -342,5 +454,47 @@ export function validateCreateReplyInput(raw: unknown): CreateReplyInput {
     ...(obj.author && typeof obj.author === "object"
       ? { author: obj.author as Partial<CommentAuthor> }
       : {}),
+  };
+}
+
+export function validateListCommentsFilter(
+  params: URLSearchParams,
+  defaultLimit = 100,
+): ListCommentsFilter {
+  const statusParam = params.get("status");
+  if (
+    statusParam !== null &&
+    statusParam !== "open" &&
+    statusParam !== "resolved" &&
+    statusParam !== "all"
+  ) {
+    throw new SiteNoteValidationError("status must be 'open', 'resolved', or 'all'");
+  }
+
+  const limitParam = params.get("limit");
+  let limit = defaultLimit;
+  if (limitParam !== null) {
+    if (!/^\d+$/.test(limitParam)) {
+      throw new SiteNoteValidationError("limit must be a positive integer between 1 and 500");
+    }
+    const parsed = Number(limitParam);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 500) {
+      throw new SiteNoteValidationError("limit must be a positive integer between 1 and 500");
+    }
+    limit = parsed;
+  }
+
+  const pagePathParam = params.get("pagePath") ?? undefined;
+  const pageUrlParam = params.get("pageUrl") ?? undefined;
+  const sinceParam = params.get("since") ?? undefined;
+  const beforeParam = params.get("before") ?? undefined;
+
+  return {
+    ...(pagePathParam ? { pagePath: normalizePagePath(pagePathParam, pagePathParam) } : {}),
+    ...(pageUrlParam ? { pageUrl: pageUrlParam } : {}),
+    ...(statusParam ? { status: statusParam } : {}),
+    ...(sinceParam ? { since: sinceParam } : {}),
+    ...(beforeParam ? { before: beforeParam } : {}),
+    limit,
   };
 }

@@ -9,10 +9,10 @@ An embeddable page & element commenting plugin for any web app — built for des
 
 ## Features
 
-- **Framework-agnostic Web Component (`<sitenote-widget>`)** — Shadow DOM CSS isolation (~14 kB gzipped), works via `<script>` tag or SSR-safe ESM import.
-- **Desktop & mobile-first UX** — Hover picking + `Alt+C` shortcut on desktop; scroll-safe tap picking, **↑ Parent / ↓ Child** DOM nudging, iOS `visualViewport` keyboard-aware bottom sheet, orphaned element detection, and `?sitenote=<id>` deep links.
-- **Rich AI agent context** — Auto-detects React/Vue/Svelte dev component source hints + `data-component` attributes, captures recent `console.error` / unhandled errors, and supports pasted/selected compressed screenshot attachments (`sitenote show <id> --save-attachments ./dir`).
-- **Live updates & production hardening** — Built-in Server-Sent Events (`GET /api/events`), sliding-window write rate limiting, payload size caps, and optional pluggable auth (anonymous/guest, Bearer/HMAC signed tokens, cookies, or trusted proxy headers).
+- **Framework-agnostic Web Component (`<sitenote-widget>`)** — Shadow DOM CSS isolation (~16 kB gzipped), works via `<script>` tag or SSR-safe ESM import (with optional CSP `styleNonce`).
+- **Desktop & mobile-first UX** — Hover picking + `Alt+C` shortcut on desktop; scroll-safe tap picking, **↑ Parent / ↓** DOM nudging, keyboard-scrollable bottom sheet, orphaned element detection, and `?sitenote=<id>` deep links.
+- **Rich AI agent context (privacy-first)** — Auto-detects React/Vue/Svelte dev component source hints + `data-component` attributes, strips sensitive URL query params & HTML attributes, supports opt-in `captureDiagnostics: true` + `redact` hooks, and compressed screenshot attachments (`sitenote show <id> --save-attachments ./dir`).
+- **Live updates & production hardening** — Built-in Server-Sent Events (`GET /api/events`) with Bearer/cookie support and backpressure protection, transactional SQLite + interprocess-locked JSON storage, streaming payload caps, rate limiting, and pluggable auth/ownership authorization.
 
 ## Quickstart
 
@@ -28,7 +28,7 @@ pnpm test
 pnpm dev:demo
 ```
 
-Open `http://localhost:4747` on desktop (or `http://<your-lan-ip>:4747` on your phone).
+Open `http://localhost:4747` on desktop (or run `HOST=0.0.0.0 pnpm dev:demo` and open `http://<your-lan-ip>:4747` on your phone).
 Click **+ Note** to pick an element, or **Comments** to leave a page-level note. Switch the **Host App Auth** dropdown at the top to test anonymous/guest comments vs. authenticated Bearer token comments.
 
 ---

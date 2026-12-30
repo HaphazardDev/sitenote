@@ -5,7 +5,8 @@
  * Supports GET/POST/PATCH/DELETE + live SSE at `/api/sitenote/events`.
  */
 import {
-  createBearerAuthResolver,
+  createHmacTokenAuthResolver,
+  createOwnershipAuthorizer,
   createSiteNoteHandler,
   SqliteStore,
 } from "@haphazarddev/sitenote/server";
@@ -17,19 +18,23 @@ const store = new SqliteStore({
   filePath: process.env.SITENOTE_DATA_PATH ?? ".sitenote/comments.db",
 });
 
+const hmacSecret = process.env.SITENOTE_HMAC_SECRET;
+// Fail closed if SITENOTE_HMAC_SECRET is not configured in production
+const authResolver = hmacSecret
+  ? createHmacTokenAuthResolver(hmacSecret)
+  : async () => ({ authenticated: false });
+
 const handler = createSiteNoteHandler({
   basePath: "/api/sitenote",
   store,
-  requireAuth: false, // Anonymous/guest allowed when no Bearer token is provided
-  authResolver: createBearerAuthResolver(async (token) => {
-    // Replace with your app's real session/JWT verification
-    if (!token) return null;
-    return {
-      kind: "authenticated",
-      id: "user_123",
-      name: "Verified User",
-    };
-  }),
+  authResolver,
+  authorize: createOwnershipAuthorizer(),
+  requireAuth: Boolean(hmacSecret),
+  requireAuthForReads: false,
+  cors: {
+    origin: process.env.NEXT_PUBLIC_APP_ORIGIN ?? "http://localhost:3000",
+    allowCredentials: true,
+  },
 });
 
 export const GET = handler;

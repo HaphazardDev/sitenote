@@ -17,7 +17,7 @@
   },
   "packageManager": "pnpm@12.31.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.13.0"
   },
   "files": [
     "dist",

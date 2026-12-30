@@ -413,6 +413,16 @@ export const WIDGET_STYLES = /* css */ `
   color: var(--sn-accent);
 }
 
+/* Scrollable body containing both composer and comments so mobile keyboards never clip submit controls */
+.sn-scroll-region {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+}
+
 .sn-composer {
   padding: 12px 14px;
   border-bottom: 1px solid var(--sn-border);
@@ -480,7 +490,7 @@ export const WIDGET_STYLES = /* css */ `
 }
 
 .sn-textarea {
-  min-height: 76px;
+  min-height: 68px;
   resize: vertical;
 }
 
@@ -553,14 +563,20 @@ export const WIDGET_STYLES = /* css */ `
   white-space: nowrap;
 }
 
+.sn-notice {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--sn-warning-soft);
+  color: var(--sn-warning);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .sn-body {
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  flex: 1;
 }
 
 .sn-empty {
@@ -749,7 +765,7 @@ export const WIDGET_STYLES = /* css */ `
   color: var(--sn-text);
 }
 
-@media (max-width: 639px) {
+@media (max-width: 639px), (max-height: 500px) {
   .sn-backdrop[data-open="true"] {
     display: block;
   }
@@ -760,7 +776,7 @@ export const WIDGET_STYLES = /* css */ `
     bottom: var(--sn-kb-offset, 0px);
     width: 100%;
     max-width: 100%;
-    max-height: min(var(--sn-vv-height, 82dvh), 86dvh);
+    max-height: min(var(--sn-vv-height, 82dvh), 92dvh);
     border-radius: 18px 18px 0 0;
     border-left: none;
     border-right: none;
